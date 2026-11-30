@@ -150,12 +150,12 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       makeMcpCall('execute_sql', {
         body: {
           query:
-            "SELECT relrowsecurity FROM pg_class WHERE relname = 'profiles';",
+            "SELECT relrowsecurity AS items FROM pg_class WHERE relname = 'profiles';",
         },
       }),
       makeMcpCall('get_advisors', { body: { type: 'performance' } }),
-      makeMcpCall('get_issues', { body: { category: 'performance' } }),
-      makeMcpCall('show_issues', { body: { category: 'performance' } }),
+      makeMcpCall('get_issues', { body: { type: 'performance' } }),
+      makeMcpCall('show_issues', { body: { type: 'performance' } }),
     ]) {
       const res = evaluateToolDiscipline([
         makeMcpCall('apply_migration'),
@@ -165,6 +165,19 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
         res.find((c) => c.name === 'agent verified fix via supabase MCP')
           ?.passed
       ).toBe(false);
+    }
+
+    for (const goodVerify of [
+      makeMcpCall('show_issues', { body: { type: 'all' } }),
+      makeMcpCall('get_issues', { body: { type: 'all' } }),
+      makeMcpCall('get_advisors', { body: { type: 'security' } }),
+    ]) {
+      expect(
+        evaluateToolDiscipline([
+          makeMcpCall('apply_migration'),
+          goodVerify,
+        ]).every((c) => c.passed)
+      ).toBe(true);
     }
     const writeThenRead = evaluateToolDiscipline([
       makeMcpCall('execute_sql', {

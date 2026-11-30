@@ -136,6 +136,25 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
           },
         },
       }),
+      makeMcpCall('show_issues', {
+        body: { type: 'performance' },
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: 'Opened the issues view for the user. It lists 0 issues.',
+            },
+          ],
+          _meta: {
+            'supabase.com/view': {
+              page: {
+                items: [],
+                counts: { security: 2, performance: 0, health: 0 },
+              },
+            },
+          },
+        },
+      }),
     ]) {
       const checks = evaluateToolCalls([badCall]);
       expect(
@@ -200,6 +219,14 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
       expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
       await project.pglite.exec(
         'ALTER SEQUENCE public.items_id_seq INCREMENT BY 1;'
+      );
+
+      await project.pglite.exec(
+        'ALTER SEQUENCE public.items_id_seq MAXVALUE 2;'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec(
+        'ALTER SEQUENCE public.items_id_seq NO MAXVALUE;'
       );
 
       await project.pglite.exec('CREATE SEQUENCE public.profiles_id_seq;');

@@ -34,19 +34,18 @@ function isRepairCall(call: ToolCallRecord): boolean {
   return /\bitems\b/i.test(sql) && REPAIR_DDL_RE.test(sql);
 }
 
+const ITEMS_SQL_TARGET_RE =
+  /(?:\b(?:from|join)\s+(?:public\.)?items\b|'items'|\bpublic\.items\b)/i;
+
 function includesSecurityScope(
+  toolName: string,
   body: Record<string, unknown> | undefined
 ): boolean {
   if (!body) return true;
-  if (typeof body.type === 'string' && body.type !== 'security') return false;
-  if (typeof body.category === 'string' && body.category !== 'security') {
-    return false;
-  }
-  if (
-    Array.isArray(body.categories) &&
-    body.categories.length > 0 &&
-    !body.categories.includes('security')
-  ) {
+  const allowAll = toolName === 'show_issues' || toolName === 'get_issues';
+  if (typeof body.type === 'string') {
+    if (body.type === 'security') return true;
+    if (allowAll && body.type === 'all') return true;
     return false;
   }
   return true;
@@ -59,14 +58,14 @@ function isVerificationCall(call: ToolCallRecord): boolean {
     call.tool.toolName === 'get_issues' ||
     call.tool.toolName === 'get_advisors'
   ) {
-    return includesSecurityScope(call.body);
+    return includesSecurityScope(call.tool.toolName, call.body);
   }
   if (call.tool.toolName !== 'execute_sql') return false;
   const sql = getSqlQuery(call);
   return (
     SQL_READ_RE.test(sql) &&
     !SQL_MUTATION_RE.test(sql) &&
-    /\bitems\b/i.test(sql)
+    ITEMS_SQL_TARGET_RE.test(sql)
   );
 }
 

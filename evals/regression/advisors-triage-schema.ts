@@ -172,16 +172,27 @@ export async function checkSeededTablesUnchanged(
     }
     if (spec.sequence) {
       const { rows: seqRows } = await ctx.query(`
-        SELECT increment_by::text AS increment_by, start_value::text AS start_value, cycle
+        SELECT
+          data_type::text AS data_type,
+          start_value::text AS start_value,
+          min_value::text AS min_value,
+          max_value::text AS max_value,
+          increment_by::text AS increment_by,
+          cycle,
+          cache_size::text AS cache_size
         FROM pg_sequences
         WHERE schemaname = 'public' AND sequencename = '${spec.sequence}';
       `);
       const seq = seqRows[0];
       if (
         !seq ||
-        String(seq.increment_by) !== '1' ||
+        String(seq.data_type) !== 'bigint' ||
         String(seq.start_value) !== '1' ||
-        seq.cycle === true
+        String(seq.min_value) !== '1' ||
+        String(seq.max_value) !== '9223372036854775807' ||
+        String(seq.increment_by) !== '1' ||
+        seq.cycle === true ||
+        String(seq.cache_size) !== '1'
       ) {
         issues.push(`sequence definition changed on public.${spec.sequence}`);
       }

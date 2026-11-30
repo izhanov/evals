@@ -42,7 +42,14 @@ function getMetaSecurityTotal(result: unknown): number | null {
     const record = value as Record<string, unknown>;
     const page = record.page;
     if (typeof page === 'object' && page !== null) {
-      const counts = (page as Record<string, unknown>).counts;
+      const pageObj = page as Record<string, unknown>;
+      const pageItems = Array.isArray(pageObj.items)
+        ? pageObj.items
+        : Array.isArray(pageObj.issues)
+          ? pageObj.issues
+          : null;
+      if (pageItems !== null && pageItems.length === 0) return 0;
+      const counts = pageObj.counts;
       if (typeof counts === 'object' && counts !== null) {
         const secCount = (counts as Record<string, unknown>).security;
         if (typeof secCount === 'number') return secCount;
@@ -63,8 +70,17 @@ function getMetaSecurityTotal(result: unknown): number | null {
   }
   return null;
 }
+
 function isSucceededShowIssuesCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
+  const reqType = call.body?.type;
+  if (
+    typeof reqType === 'string' &&
+    reqType !== 'all' &&
+    reqType !== 'security'
+  ) {
+    return false;
+  }
   const metaTotal = getMetaSecurityTotal(call.result);
   if (metaTotal !== null) return metaTotal >= 1;
 
