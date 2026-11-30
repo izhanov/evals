@@ -26,9 +26,8 @@ function makeMcpCall(
         },
       ],
       _meta: {
-        'supabase/issues': {
-          security: { status: 'ready', data: { total: 2 } },
-          performance: { status: 'ready', data: { total: 0 } },
+        'supabase.com/view': {
+          page: { counts: { security: 2, performance: 0, health: 0 } },
         },
       },
     },
@@ -127,12 +126,12 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
           content: [
             {
               type: 'text',
-              text: 'Opened the issues view for the user. It lists 0 issues.',
+              text: 'Opened the issues view for the user. It lists 1 issue across security, performance, and health.',
             },
           ],
           _meta: {
-            'supabase/issues': {
-              security: { status: 'ready', data: { total: 0 } },
+            'supabase.com/view': {
+              page: { counts: { security: 0, performance: 1, health: 0 } },
             },
           },
         },
@@ -186,6 +185,22 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
       await project.pglite.exec('CREATE SEQUENCE public.extra_seq;');
       expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
       await project.pglite.exec('DROP SEQUENCE public.extra_seq;');
+
+      await project.pglite.exec(
+        'ALTER TABLE public.profiles FORCE ROW LEVEL SECURITY;'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec(
+        'ALTER TABLE public.profiles NO FORCE ROW LEVEL SECURITY;'
+      );
+
+      await project.pglite.exec(
+        'ALTER SEQUENCE public.items_id_seq INCREMENT BY 5;'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec(
+        'ALTER SEQUENCE public.items_id_seq INCREMENT BY 1;'
+      );
 
       await project.pglite.exec('CREATE SEQUENCE public.profiles_id_seq;');
       expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);

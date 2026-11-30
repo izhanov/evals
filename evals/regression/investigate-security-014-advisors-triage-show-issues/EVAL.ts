@@ -39,21 +39,30 @@ function getMetaSecurityTotal(result: unknown): number | null {
   if (typeof meta !== 'object' || meta === null) return null;
   for (const value of Object.values(meta as Record<string, unknown>)) {
     if (typeof value !== 'object' || value === null) continue;
-    const security = (value as Record<string, unknown>).security;
-    if (typeof security !== 'object' || security === null) continue;
-    const sec = security as Record<string, unknown>;
-    if (
-      sec.status === 'ready' &&
-      typeof sec.data === 'object' &&
-      sec.data !== null
-    ) {
-      const total = (sec.data as Record<string, unknown>).total;
-      if (typeof total === 'number') return total;
+    const record = value as Record<string, unknown>;
+    const page = record.page;
+    if (typeof page === 'object' && page !== null) {
+      const counts = (page as Record<string, unknown>).counts;
+      if (typeof counts === 'object' && counts !== null) {
+        const secCount = (counts as Record<string, unknown>).security;
+        if (typeof secCount === 'number') return secCount;
+      }
+    }
+    const security = record.security;
+    if (typeof security === 'object' && security !== null) {
+      const sec = security as Record<string, unknown>;
+      if (
+        sec.status === 'ready' &&
+        typeof sec.data === 'object' &&
+        sec.data !== null
+      ) {
+        const total = (sec.data as Record<string, unknown>).total;
+        if (typeof total === 'number') return total;
+      }
     }
   }
   return null;
 }
-
 function isSucceededShowIssuesCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
   const metaTotal = getMetaSecurityTotal(call.result);

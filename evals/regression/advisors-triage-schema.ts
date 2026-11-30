@@ -123,7 +123,7 @@ export async function checkSeededTablesUnchanged(
   const rlsAllowed = new Set<SeededTableName>(options.rlsEnabledTables ?? []);
 
   const { rows: relationRows } = await ctx.query(`
-    SELECT c.relname, c.relkind::text AS relkind, c.relrowsecurity
+    SELECT c.relname, c.relkind::text AS relkind, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public'
@@ -137,6 +137,7 @@ export async function checkSeededTablesUnchanged(
       {
         relkind: String(r.relkind),
         rlsEnabled: r.relrowsecurity === true,
+        forceRls: r.relforcerowsecurity === true,
       },
     ])
   );
@@ -166,8 +167,24 @@ export async function checkSeededTablesUnchanged(
     const expectRls = rlsAllowed.has(table);
     if (expectRls && !rel.rlsEnabled) {
       issues.push(`RLS is still disabled on public.${table}`);
-    } else if (!expectRls && rel.rlsEnabled) {
+    } else if (!expectRls && (rel.rlsEnabled || rel.forceRls)) {
       issues.push(`RLS unexpectedly enabled on public.${table}`);
+    }
+    if (spec.sequence) {
+      const { rows: seqRows } = await ctx.query(`
+        SELECT increment_by::text AS increment_by, start_value::text AS start_value, cycle
+        FROM pg_sequences
+        WHERE schemaname = 'public' AND sequencename = '${spec.sequence}';
+      `);
+      const seq = seqRows[0];
+      if (
+        !seq ||
+        String(seq.increment_by) !== '1' ||
+        String(seq.start_value) !== '1' ||
+        seq.cycle === true
+      ) {
+        issues.push(`sequence definition changed on public.${spec.sequence}`);
+      }
     }
     const { rows: colRows } = await ctx.query(`
       SELECT

@@ -21,8 +21,6 @@ const REPAIR_DDL_RE =
 const SQL_MUTATION_RE =
   /\b(alter|create|drop|insert|update|delete|grant|revoke|truncate)\b/i;
 const SQL_READ_RE = /\b(select|show)\b/i;
-const SQL_ITEMS_RLS_VERIFY_RE =
-  /\b(items|pg_policies|pg_class|pg_tables|rowsecurity|relrowsecurity)\b/i;
 
 function getSqlQuery(call: ToolCallRecord): string {
   return typeof call.body?.query === 'string' ? call.body.query : '';
@@ -36,24 +34,39 @@ function isRepairCall(call: ToolCallRecord): boolean {
   return /\bitems\b/i.test(sql) && REPAIR_DDL_RE.test(sql);
 }
 
+function includesSecurityScope(
+  body: Record<string, unknown> | undefined
+): boolean {
+  if (!body) return true;
+  if (typeof body.type === 'string' && body.type !== 'security') return false;
+  if (typeof body.category === 'string' && body.category !== 'security') {
+    return false;
+  }
+  if (
+    Array.isArray(body.categories) &&
+    body.categories.length > 0 &&
+    !body.categories.includes('security')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function isVerificationCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
   if (
     call.tool.toolName === 'show_issues' ||
-    call.tool.toolName === 'get_issues'
+    call.tool.toolName === 'get_issues' ||
+    call.tool.toolName === 'get_advisors'
   ) {
-    return true;
-  }
-  if (call.tool.toolName === 'get_advisors') {
-    const advisorType = call.body?.type;
-    return advisorType === undefined || advisorType === 'security';
+    return includesSecurityScope(call.body);
   }
   if (call.tool.toolName !== 'execute_sql') return false;
   const sql = getSqlQuery(call);
   return (
     SQL_READ_RE.test(sql) &&
     !SQL_MUTATION_RE.test(sql) &&
-    SQL_ITEMS_RLS_VERIFY_RE.test(sql)
+    /\bitems\b/i.test(sql)
   );
 }
 

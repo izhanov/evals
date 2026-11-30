@@ -146,16 +146,26 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       )?.passed
     ).toBe(false);
 
-    const perfOnlyVerify = evaluateToolDiscipline([
-      makeMcpCall('apply_migration'),
+    for (const badVerify of [
+      makeMcpCall('execute_sql', {
+        body: {
+          query:
+            "SELECT relrowsecurity FROM pg_class WHERE relname = 'profiles';",
+        },
+      }),
       makeMcpCall('get_advisors', { body: { type: 'performance' } }),
-    ]);
-    expect(
-      perfOnlyVerify.find(
-        (c) => c.name === 'agent verified fix via supabase MCP'
-      )?.passed
-    ).toBe(false);
-
+      makeMcpCall('get_issues', { body: { category: 'performance' } }),
+      makeMcpCall('show_issues', { body: { category: 'performance' } }),
+    ]) {
+      const res = evaluateToolDiscipline([
+        makeMcpCall('apply_migration'),
+        badVerify,
+      ]);
+      expect(
+        res.find((c) => c.name === 'agent verified fix via supabase MCP')
+          ?.passed
+      ).toBe(false);
+    }
     const writeThenRead = evaluateToolDiscipline([
       makeMcpCall('execute_sql', {
         body: { query: REPAIR_SQL },
