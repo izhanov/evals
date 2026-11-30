@@ -1112,6 +1112,8 @@ export function supabaseMcpServer(
     version?: string;
     /** Branch, tag, or full commit SHA from supabase/mcp. SUPABASE_MCP_REPO_PATH takes precedence. */
     revision?: string;
+    /** Fronts the HTTP transport with a stdio proxy advertising MCP Apps support. */
+    experimentalApps?: boolean;
   } = {}
 ): McpServerDefinition {
   if (options.revision !== undefined && options.version !== undefined) {
@@ -1127,6 +1129,7 @@ export function supabaseMcpServer(
     'feedback',
   ];
   const version = options.version ?? MCP_SERVER_VERSION;
+  const experimentalApps = options.experimentalApps ?? false;
 
   return {
     name: 'supabase-mcp',
@@ -1144,6 +1147,7 @@ export function supabaseMcpServer(
           'supabase-mcp: feedback needs a non-production apiUrl; no other features enabled'
         );
       }
+      const resolvedToken = accessToken ?? THROWAWAY_ACCESS_TOKEN;
       // Server flags are identical whether we launch the published package via
       // npx or a local build directly with node.
       const serverArgs = [
@@ -1151,7 +1155,7 @@ export function supabaseMcpServer(
         // independent features (docs) it never authenticates against the
         // management API, so a well-formed throwaway is enough.
         '--access-token',
-        accessToken ?? THROWAWAY_ACCESS_TOKEN,
+        resolvedToken,
         '--features',
         enabledFeatures.join(','),
       ];
@@ -1194,18 +1198,50 @@ export function supabaseMcpServer(
                 : '')
           );
         }
+      }
+
+      const repoSources =
+        sourceBuild && options.revision !== undefined
+          ? {
+              'supabase/mcp': {
+                revision: options.revision,
+                commitSha: sourceBuild.commitSha,
+              },
+            }
+          : undefined;
+
+      if (experimentalApps) {
+        const proxyPath = realpathSync(
+          fileURLToPath(new URL('./mcp-apps-proxy.mjs', import.meta.url))
+        );
+        const proxyArgs = [
+          proxyPath,
+          '--access-token',
+          resolvedToken,
+          '--features',
+          enabledFeatures.join(','),
+          ...(apiUrl ? ['--api-url', apiUrl] : []),
+          '--',
+          ...(local
+            ? ['node', local.entry, '--http']
+            : ['npx', `@supabase/mcp-server-supabase@${version}`, '--http']),
+        ];
+        const mounts: SandboxMount[] = [
+          { hostPath: dirname(proxyPath), readonly: true },
+          ...(local ? [{ hostPath: local.mountRoot, readonly: true }] : []),
+        ];
+        return {
+          config: { command: 'node', args: proxyArgs, env },
+          repoSources,
+          mounts,
+        };
+      }
+
+      if (local) {
         // Resolve Node through PATH because host and container binary paths differ.
         return {
           config: { command: 'node', args: [local.entry, ...serverArgs], env },
-          repoSources:
-            sourceBuild && options.revision !== undefined
-              ? {
-                  'supabase/mcp': {
-                    revision: options.revision,
-                    commitSha: sourceBuild.commitSha,
-                  },
-                }
-              : undefined,
+          repoSources,
           mounts: [{ hostPath: local.mountRoot, readonly: true }],
         };
       }
