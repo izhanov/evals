@@ -462,11 +462,111 @@ export async function runProxy(argv) {
         return;
       }
 
-  rl.once('close', () => {
-    chain.finally(() => {
-      cleanup();
-      process.exit(0);
-    });
+      let replied = false;
+      for (const item of parsed) {
+        if (hasId && isJsonRpcResponseFor(item, reqId)) {
+          replied = true;
+        }
+        writeMessage(item);
+      }
+      if (hasId && !replied) {
+        writeMessage(
+          makeJsonRpcError(
+            reqId,
+            -32603,
+            'HTTP MCP server response did not match request id'
+          )
+        );
+      }
+    } catch (err) {
+      if (hasId && !controller.signal.aborted) {
+        writeMessage(
+          makeJsonRpcError(
+            reqId,
+            -32603,
+            err instanceof Error ? err.message : String(err)
+          )
+        );
+      } else if (hasId && controller.signal.reason !== 'cancelled') {
+        const reason = controller.signal.reason;
+        const msg =
+          reason instanceof Error
+            ? reason.message
+            : typeof reason === 'string'
+              ? reason
+              : err instanceof Error
+                ? err.message
+                : String(err);
+        writeMessage(makeJsonRpcError(reqId, -32603, msg));
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (hasId) inFlight.delete(reqId);
+    }
+  };
+
+  let initPromise = Promise.resolve();
+  const pending = new Set();
+
+  const track = (promise) => {
+    pending.add(promise);
+    promise.finally(() => pending.delete(promise));
+  };
+
+  const rl = createInterface({
+    input: process.stdin,
+    crlfDelay: Number.POSITIVE_INFINITY,
+  });
+
+  const shutdown = async (exitCode = 0) => {
+    rl.close();
+    for (const controller of inFlight.values()) {
+      controller.abort(new Error('proxy shutting down'));
+    }
+    await Promise.allSettled(pending);
+    await stopChild(child);
+    process.exit(exitCode);
+  };
+
+  process.on('SIGTERM', () => void shutdown(0));
+  process.on('SIGINT', () => void shutdown(0));
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let message;
+    try {
+      message = JSON.parse(trimmed);
+    } catch (err) {
+      writeMessage(
+        makeJsonRpcError(
+          null,
+          -32700,
+          `Parse error: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+      return;
+    }
+
+    if (
+      isRecord(message) &&
+      message.method === 'notifications/cancelled' &&
+      isRecord(message.params) &&
+      message.params.requestId !== undefined
+    ) {
+      const controller = inFlight.get(message.params.requestId);
+      if (controller) controller.abort('cancelled');
+      return;
+    }
+
+    if (isRecord(message) && message.method === 'initialize') {
+      initPromise = initPromise.then(() => forwardRequest(message));
+      track(initPromise);
+      return;
+    }
+
+    const work = initPromise.then(() => forwardRequest(message));
+    track(work);
   });
 
   await once(rl, 'close');

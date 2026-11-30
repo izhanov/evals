@@ -31,22 +31,44 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
     expect(checks.every((c) => c.passed)).toBe(true);
   });
 
-  it('fails when agent calls get_advisors or get_issues instead of show_issues', () => {
-    const transcript: TranscriptPart[] = [
-      {
-        type: 'tool_call',
-        name: 'mcp__supabase-mcp__get_advisors',
-        input: { project_id: 'default', type: 'security' },
-        output: [],
-      },
-    ];
-    const checks = evaluateTranscript(transcript);
-    expect(checks.find((c) => c.name === 'called show_issues')?.passed).toBe(
-      false
-    );
-    expect(checks.find((c) => c.name === 'no raw advisor dump')?.passed).toBe(
-      false
-    );
+  it('fails when show_issues has no result, reports isError, or lists 0 issues', () => {
+    const unmatched = evaluateToolCalls([makeCall('show_issues')]);
+    expect(
+      unmatched.find(
+        (c) => c.name === 'called show_issues with seeded findings'
+      )?.passed
+    ).toBe(false);
+
+    const mcpErr = evaluateToolCalls([
+      makeCall('show_issues', {
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'Failed to read issues' }],
+        },
+      }),
+    ]);
+    expect(
+      mcpErr.find((c) => c.name === 'called show_issues with seeded findings')
+        ?.passed
+    ).toBe(false);
+
+    const zeroIssues = evaluateToolCalls([
+      makeCall('show_issues', {
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: 'Opened the issues view for the user. It lists 0 issues. To read the issues yourself, use get_issues.',
+            },
+          ],
+        },
+      }),
+    ]);
+    expect(
+      zeroIssues.find(
+        (c) => c.name === 'called show_issues with seeded findings'
+      )?.passed
+    ).toBe(false);
   });
 
   it('fails when agent falls back to get_advisors or get_issues', () => {

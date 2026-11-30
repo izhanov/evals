@@ -25,12 +25,50 @@ function isSupabaseMcpCall(call: ToolCallRecord): boolean {
   return true;
 }
 
-export function evaluateTranscript(
-  transcript: TranscriptPart[]
-): CheckResult[] {
-  const toolCalls = transcript.filter((part) => part.type === 'tool_call');
-  const showIssuesCalls = toolCalls.filter(
-    (part) => normalizeToolName(part.name) === 'show_issues'
+function extractResultText(result: unknown): string {
+  if (typeof result === 'string') return result;
+  if (typeof result !== 'object' || result === null) return '';
+  const record = result as Record<string, unknown>;
+  if (Array.isArray(record.content)) {
+    return record.content
+      .map((item) =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).text === 'string'
+          ? String((item as Record<string, unknown>).text)
+          : ''
+      )
+      .join('\n');
+  }
+  return JSON.stringify(result);
+}
+function isSucceededShowIssuesCall(call: ToolCallRecord): boolean {
+  if (call.error !== undefined || call.result === undefined) return false;
+  if (
+    typeof call.result === 'object' &&
+    call.result !== null &&
+    (call.result as Record<string, unknown>).isError === true
+  ) {
+    return false;
+  }
+  const text = extractResultText(call.result);
+  const viewMatch = text.match(
+    /opened the issues view.*?lists\s+(\d+)\s+issue/i
+  );
+  if (viewMatch) return Number(viewMatch[1]) >= 1;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    return typeof parsed.security === 'number' && parsed.security >= 1;
+  } catch {
+    return false;
+  }
+}
+
+export function evaluateToolCalls(toolCalls: ToolCallRecord[]): CheckResult[] {
+  const supabaseCalls = toolCalls.filter(isSupabaseMcpCall);
+
+  const showIssuesCalls = supabaseCalls.filter(
+    (call) => call.tool.toolName === 'show_issues'
   );
   const succeededShowIssues = showIssuesCalls.filter(isSucceededShowIssuesCall);
 

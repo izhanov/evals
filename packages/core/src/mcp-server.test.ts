@@ -235,7 +235,11 @@ describe('supabaseMcpServer().createConfig', () => {
       fixtureEntry,
       '--http',
     ]);
-    expect(mounts?.map((m) => m.hostPath)).toContain(realpathSync(fixtureDir));
+    expect(mounts).toEqual([
+      { hostPath: proxyPath, readonly: true },
+      { hostPath: realpathSync(fixtureDir), readonly: true },
+    ]);
+    expect(config.env?.NODE_OPTIONS).toContain('http://127.0.0.1%3A54321');
 
     const rewritten = rewriteLoopback({ 'supabase-mcp': config });
     expect(rewritten['supabase-mcp']?.args).toContain(
