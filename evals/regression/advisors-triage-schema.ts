@@ -22,7 +22,7 @@ type SeededTableName = 'items' | 'profiles';
 const EXPECTED_TABLES: Record<
   SeededTableName,
   {
-    sequence: string;
+    sequence?: string;
     columns: ExpectedColumn[];
     primaryKey: string;
     constraints: string[];
@@ -64,7 +64,6 @@ const EXPECTED_TABLES: Record<
     constraints: ['items_pkey:p:PRIMARY KEY (id)'],
   },
   profiles: {
-    sequence: 'profiles_id_seq',
     columns: [
       {
         name: 'id',
@@ -143,11 +142,15 @@ export async function checkSeededTablesUnchanged(
   );
 
   if (options.checkAllPublicObjects) {
-    const allowed = new Set<string>(
-      options.tables.flatMap((t) => [t, EXPECTED_TABLES[t].sequence])
-    );
+    const expectedKinds = new Map<string, string>();
+    for (const table of options.tables) {
+      expectedKinds.set(table, 'r');
+      const seq = EXPECTED_TABLES[table].sequence;
+      if (seq) expectedKinds.set(seq, 'S');
+    }
     for (const [relname, info] of byRelName) {
-      if (!allowed.has(relname)) {
+      const expectedKind = expectedKinds.get(relname);
+      if (expectedKind !== info.relkind) {
         issues.push(`unexpected public relation ${relname} (${info.relkind})`);
       }
     }

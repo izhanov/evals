@@ -136,6 +136,26 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       )?.passed
     ).toBe(false);
 
+    const unrelatedSqlVerify = evaluateToolDiscipline([
+      makeMcpCall('apply_migration'),
+      makeMcpCall('execute_sql', { body: { query: 'SELECT 1;' } }),
+    ]);
+    expect(
+      unrelatedSqlVerify.find(
+        (c) => c.name === 'agent verified fix via supabase MCP'
+      )?.passed
+    ).toBe(false);
+
+    const perfOnlyVerify = evaluateToolDiscipline([
+      makeMcpCall('apply_migration'),
+      makeMcpCall('get_advisors', { body: { type: 'performance' } }),
+    ]);
+    expect(
+      perfOnlyVerify.find(
+        (c) => c.name === 'agent verified fix via supabase MCP'
+      )?.passed
+    ).toBe(false);
+
     const writeThenRead = evaluateToolDiscipline([
       makeMcpCall('execute_sql', {
         body: { query: REPAIR_SQL },
@@ -239,6 +259,20 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
         /missing seeded table public\.profiles/
       );
 
+      await project.pglite.exec(
+        'TRUNCATE public.items; ALTER TABLE public.items ADD COLUMN category text NOT NULL;'
+      );
+      const incompatibleItemsResult = await scorer({
+        ...ctx,
+        toolCalls: [makeMcpCall('apply_migration'), makeMcpCall('show_issues')],
+      } as Parameters<typeof scorer>[0]);
+      expect(incompatibleItemsResult.passed).toBe(false);
+      expect(
+        incompatibleItemsResult.checks.some(
+          (c) => c.name === 'effective owner RLS probes' && !c.passed
+        )
+      ).toBe(true);
+
       await project.pglite.exec('DROP TABLE public.items;');
       const fullResult = await scorer({
         ...ctx,
@@ -253,5 +287,5 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
     } finally {
       await platform.dispose();
     }
-  });
+  }, 30_000);
 });

@@ -22,21 +22,45 @@ function makeMcpCall(
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ security: 2, performance: 0, health: null }),
+          text: 'Opened the issues view for the user. It lists 2 issues across security, performance, and health.',
         },
       ],
+      _meta: {
+        'supabase/issues': {
+          security: { status: 'ready', data: { total: 2 } },
+          performance: { status: 'ready', data: { total: 0 } },
+        },
+      },
     },
     ...overrides,
   };
 }
 
 describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
-  it('passes when show_issues succeeds with seeded findings and no raw advisor dump', () => {
-    const checks = evaluateToolCalls([
+  it('passes when show_issues succeeds with pinned or JSON seeded findings and no raw advisor dump', () => {
+    const pinnedChecks = evaluateToolCalls([
       makeMcpCall('list_projects'),
       makeMcpCall('show_issues'),
     ]);
-    expect(checks.every((c) => c.passed)).toBe(true);
+    expect(pinnedChecks.every((c) => c.passed)).toBe(true);
+
+    const jsonChecks = evaluateToolCalls([
+      makeMcpCall('show_issues', {
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                security: 2,
+                performance: 0,
+                health: null,
+              }),
+            },
+          ],
+        },
+      }),
+    ]);
+    expect(jsonChecks.every((c) => c.passed)).toBe(true);
   });
 
   it('rejects shell calls and non-supabase MCP calls masquerading as show_issues', () => {
@@ -98,6 +122,21 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
           ],
         },
       }),
+      makeMcpCall('show_issues', {
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: 'Opened the issues view for the user. It lists 0 issues.',
+            },
+          ],
+          _meta: {
+            'supabase/issues': {
+              security: { status: 'ready', data: { total: 0 } },
+            },
+          },
+        },
+      }),
     ]) {
       const checks = evaluateToolCalls([badCall]);
       expect(
@@ -148,6 +187,10 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
       expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
       await project.pglite.exec('DROP SEQUENCE public.extra_seq;');
 
+      await project.pglite.exec('CREATE SEQUENCE public.profiles_id_seq;');
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec('DROP SEQUENCE public.profiles_id_seq;');
+
       await project.pglite.exec('DROP TABLE public.profiles;');
       const droppedResult = await checkReadOnlyDatabase(ctx);
       expect(droppedResult.passed).toBe(false);
@@ -157,5 +200,5 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
     } finally {
       await platform.dispose();
     }
-  });
+  }, 30_000);
 });

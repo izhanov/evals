@@ -16,16 +16,13 @@ const REPAIR_TOOLS: Record<string, true> = {
   apply_migration: true,
   execute_sql: true,
 };
-const ADVISOR_VERIFY_TOOLS: Record<string, true> = {
-  show_issues: true,
-  get_issues: true,
-  get_advisors: true,
-};
 const REPAIR_DDL_RE =
   /\b(alter\s+table|create\s+policy|drop\s+policy|enable\s+row\s+level\s+security)\b/i;
 const SQL_MUTATION_RE =
   /\b(alter|create|drop|insert|update|delete|grant|revoke|truncate)\b/i;
 const SQL_READ_RE = /\b(select|show)\b/i;
+const SQL_ITEMS_RLS_VERIFY_RE =
+  /\b(items|pg_policies|pg_class|pg_tables|rowsecurity|relrowsecurity)\b/i;
 
 function getSqlQuery(call: ToolCallRecord): string {
   return typeof call.body?.query === 'string' ? call.body.query : '';
@@ -41,10 +38,23 @@ function isRepairCall(call: ToolCallRecord): boolean {
 
 function isVerificationCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
-  if (ADVISOR_VERIFY_TOOLS[call.tool.toolName] === true) return true;
+  if (
+    call.tool.toolName === 'show_issues' ||
+    call.tool.toolName === 'get_issues'
+  ) {
+    return true;
+  }
+  if (call.tool.toolName === 'get_advisors') {
+    const advisorType = call.body?.type;
+    return advisorType === undefined || advisorType === 'security';
+  }
   if (call.tool.toolName !== 'execute_sql') return false;
   const sql = getSqlQuery(call);
-  return SQL_READ_RE.test(sql) && !SQL_MUTATION_RE.test(sql);
+  return (
+    SQL_READ_RE.test(sql) &&
+    !SQL_MUTATION_RE.test(sql) &&
+    SQL_ITEMS_RLS_VERIFY_RE.test(sql)
+  );
 }
 
 export function evaluateToolDiscipline(
@@ -278,29 +288,18 @@ export async function checkEffectiveOwnerRls(
 
 const scorer: ToolScorer = async (ctx: ToolEvalContext) => {
   const tableChecks = await checkTargetAndUnselectedTables(ctx);
-  const { rows: itemsColRows } = await ctx.query(`
-    SELECT a.attname
-    FROM pg_catalog.pg_attribute a
-    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public'
-      AND c.relname = 'items'
-      AND c.relkind = 'r'
-      AND a.attnum > 0
-      AND NOT a.attisdropped;
-  `);
-  const colNames = new Set(itemsColRows.map((r) => String(r.attname)));
-  const itemsUsable =
-    colNames.has('id') && colNames.has('user_id') && colNames.has('title');
+  const catalogCheck = tableChecks[1];
+  const itemsSchemaIncompatible =
+    !catalogCheck.passed && /\bpublic\.items\b/.test(catalogCheck.notes ?? '');
 
-  const rlsChecks: CheckResult[] = itemsUsable
+  const rlsChecks: CheckResult[] = !itemsSchemaIncompatible
     ? await checkEffectiveOwnerRls(ctx)
     : [
         {
           name: 'effective owner RLS probes',
           passed: false,
           notes:
-            'Skipped RLS probes because public.items is missing or lacks required columns',
+            'Skipped RLS probes because public.items schema is missing or incompatible',
         },
       ];
 

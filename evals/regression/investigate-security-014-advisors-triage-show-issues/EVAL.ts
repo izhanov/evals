@@ -33,15 +33,43 @@ function extractResultText(result: unknown): string {
   return JSON.stringify(result);
 }
 
+function getMetaSecurityTotal(result: unknown): number | null {
+  if (typeof result !== 'object' || result === null) return null;
+  const meta = (result as Record<string, unknown>)._meta;
+  if (typeof meta !== 'object' || meta === null) return null;
+  for (const value of Object.values(meta as Record<string, unknown>)) {
+    if (typeof value !== 'object' || value === null) continue;
+    const security = (value as Record<string, unknown>).security;
+    if (typeof security !== 'object' || security === null) continue;
+    const sec = security as Record<string, unknown>;
+    if (
+      sec.status === 'ready' &&
+      typeof sec.data === 'object' &&
+      sec.data !== null
+    ) {
+      const total = (sec.data as Record<string, unknown>).total;
+      if (typeof total === 'number') return total;
+    }
+  }
+  return null;
+}
+
 function isSucceededShowIssuesCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
+  const metaTotal = getMetaSecurityTotal(call.result);
+  if (metaTotal !== null) return metaTotal >= 1;
+
   const text = extractResultText(call.result);
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
-    return typeof parsed.security === 'number' && parsed.security >= 1;
+    if (typeof parsed.security === 'number') return parsed.security >= 1;
   } catch {
-    return false;
+    // Not JSON; fall through to pinned text summary.
   }
+  const viewMatch = text.match(
+    /opened the issues view.*?lists\s+(\d+)\s+issue/i
+  );
+  return viewMatch !== null && Number(viewMatch[1]) >= 1;
 }
 
 export function evaluateToolCalls(toolCalls: ToolCallRecord[]): CheckResult[] {
