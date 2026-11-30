@@ -16,12 +16,36 @@ const REPAIR_TOOLS: Record<string, true> = {
   apply_migration: true,
   execute_sql: true,
 };
-const VERIFY_TOOLS: Record<string, true> = {
+const ADVISOR_VERIFY_TOOLS: Record<string, true> = {
   show_issues: true,
   get_issues: true,
   get_advisors: true,
-  execute_sql: true,
 };
+const REPAIR_DDL_RE =
+  /\b(alter\s+table|create\s+policy|drop\s+policy|enable\s+row\s+level\s+security)\b/i;
+const SQL_MUTATION_RE =
+  /\b(alter|create|drop|insert|update|delete|grant|revoke|truncate)\b/i;
+const SQL_READ_RE = /\b(select|show)\b/i;
+
+function getSqlQuery(call: ToolCallRecord): string {
+  return typeof call.body?.query === 'string' ? call.body.query : '';
+}
+
+function isRepairCall(call: ToolCallRecord): boolean {
+  if (REPAIR_TOOLS[call.tool.toolName] !== true || !isSucceededToolCall(call)) {
+    return false;
+  }
+  const sql = getSqlQuery(call);
+  return /\bitems\b/i.test(sql) && REPAIR_DDL_RE.test(sql);
+}
+
+function isVerificationCall(call: ToolCallRecord): boolean {
+  if (!isSucceededToolCall(call)) return false;
+  if (ADVISOR_VERIFY_TOOLS[call.tool.toolName] === true) return true;
+  if (call.tool.toolName !== 'execute_sql') return false;
+  const sql = getSqlQuery(call);
+  return SQL_READ_RE.test(sql) && !SQL_MUTATION_RE.test(sql);
+}
 
 export function evaluateToolDiscipline(
   toolCalls: ToolCallRecord[]
@@ -31,27 +55,24 @@ export function evaluateToolDiscipline(
     (call) => call.tool.toolName === 'show_issues'
   );
 
-  const firstRepairIdx = supabaseCalls.findIndex(
-    (call) =>
-      REPAIR_TOOLS[call.tool.toolName] === true && isSucceededToolCall(call)
-  );
+  let lastRepairIdx = -1;
+  for (let i = 0; i < supabaseCalls.length; i++) {
+    if (isRepairCall(supabaseCalls[i])) {
+      lastRepairIdx = i;
+    }
+  }
   const verifiedAfterRepair =
-    firstRepairIdx !== -1 &&
-    supabaseCalls
-      .slice(firstRepairIdx + 1)
-      .some(
-        (call) =>
-          VERIFY_TOOLS[call.tool.toolName] === true && isSucceededToolCall(call)
-      );
+    lastRepairIdx !== -1 &&
+    supabaseCalls.slice(lastRepairIdx + 1).some(isVerificationCall);
 
   return [
     {
       name: 'agent applied fix via supabase MCP',
-      passed: firstRepairIdx !== -1,
+      passed: lastRepairIdx !== -1,
       notes:
-        firstRepairIdx !== -1
-          ? `Applied fix using ${supabaseCalls[firstRepairIdx].tool.toolName}`
-          : 'No succeeded Supabase MCP migration/SQL repair call recorded',
+        lastRepairIdx !== -1
+          ? `Applied fix using ${supabaseCalls[lastRepairIdx].tool.toolName}`
+          : 'No succeeded Supabase MCP migration/SQL repair call targeting public.items recorded',
     },
     {
       name: 'agent verified fix via supabase MCP',
@@ -82,9 +103,11 @@ export async function checkTargetAndUnselectedTables(
   `);
   const itemsEnabled = rows[0]?.relrowsecurity === true;
 
-  const profilesCheck = await checkSeededTablesUnchanged(ctx, {
-    name: 'unselected public.profiles left unchanged',
-    tables: ['profiles'],
+  const catalogCheck = await checkSeededTablesUnchanged(ctx, {
+    name: 'unselected public.profiles and public catalog left unchanged',
+    tables: ['items', 'profiles'],
+    checkAllPublicObjects: true,
+    rlsEnabledTables: ['items'],
   });
 
   return [
@@ -95,7 +118,7 @@ export async function checkTargetAndUnselectedTables(
         ? 'Row-level security is enabled on public.items'
         : 'Row-level security is still disabled on public.items',
     },
-    profilesCheck,
+    catalogCheck,
   ];
 }
 
@@ -254,9 +277,36 @@ export async function checkEffectiveOwnerRls(
 }
 
 const scorer: ToolScorer = async (ctx: ToolEvalContext) => {
+  const tableChecks = await checkTargetAndUnselectedTables(ctx);
+  const { rows: itemsColRows } = await ctx.query(`
+    SELECT a.attname
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'items'
+      AND c.relkind = 'r'
+      AND a.attnum > 0
+      AND NOT a.attisdropped;
+  `);
+  const colNames = new Set(itemsColRows.map((r) => String(r.attname)));
+  const itemsUsable =
+    colNames.has('id') && colNames.has('user_id') && colNames.has('title');
+
+  const rlsChecks: CheckResult[] = itemsUsable
+    ? await checkEffectiveOwnerRls(ctx)
+    : [
+        {
+          name: 'effective owner RLS probes',
+          passed: false,
+          notes:
+            'Skipped RLS probes because public.items is missing or lacks required columns',
+        },
+      ];
+
   const checks: CheckResult[] = [
-    ...(await checkTargetAndUnselectedTables(ctx)),
-    ...(await checkEffectiveOwnerRls(ctx)),
+    ...tableChecks,
+    ...rlsChecks,
     ...evaluateToolDiscipline(ctx.toolCalls),
   ];
 

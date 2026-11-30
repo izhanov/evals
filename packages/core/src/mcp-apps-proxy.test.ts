@@ -684,4 +684,78 @@ describe('mcp-apps-proxy stdio-to-HTTP', () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('escalates to process-group SIGKILL when launcher exits before a SIGTERM-ignoring descendant', async () => {
+    if (process.platform === 'win32') return;
+    const tmpDir = mkdtempSync(join(tmpdir(), 'mcp-proxy-pgroup-'));
+    const pidPath = join(tmpDir, 'descendant.pid');
+    const descendantScript = `
+      import { writeFileSync } from 'node:fs';
+      process.on('SIGTERM', () => {});
+      writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `;
+    const launcherScript = `
+      import { spawn } from 'node:child_process';
+      const sub = spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(descendantScript)}], {
+        stdio: 'ignore',
+      });
+      process.on('SIGTERM', () => process.exit(0));
+      setInterval(() => {}, 1000);
+    `;
+
+    const proxy = spawn(
+      process.execPath,
+      [
+        PROXY_PATH,
+        '--access-token',
+        'test-token',
+        '--',
+        process.execPath,
+        '--input-type=module',
+        '-e',
+        launcherScript,
+        '--',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    let descendantPid = 0;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          const raw = readFileSync(pidPath, 'utf8').trim();
+          if (raw) {
+            descendantPid = Number(raw);
+            break;
+          }
+        } catch {
+          // Descendant has not written pid file yet.
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(descendantPid).toBeGreaterThan(0);
+
+      proxy.kill('SIGTERM');
+      await once(proxy, 'exit');
+
+      let alive = true;
+      try {
+        process.kill(descendantPid, 0);
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (descendantPid > 0) {
+        try {
+          process.kill(descendantPid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 10_000);
 });

@@ -314,18 +314,41 @@ function waitForChildUrl(child, timeoutMs = 30_000, signal) {
   });
 }
 
-async function stopChild(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, 'exit').catch(() => undefined);
+function isProcessGroupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ESRCH';
+  }
+}
+
+async function waitForGroupExit(child, pgid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const childDone = child.exitCode !== null || child.signalCode !== null;
+    const groupDone = pgid === null || !isProcessGroupAlive(pgid);
+    if (childDone && groupDone) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const childDone = child.exitCode !== null || child.signalCode !== null;
+  const groupDone = pgid === null || !isProcessGroupAlive(pgid);
+  return childDone && groupDone;
+}
+
+async function stopChild(child, graceMs = 2_000) {
+  const pgid = process.platform !== 'win32' && child.pid ? child.pid : null;
+  const childDone = child.exitCode !== null || child.signalCode !== null;
+  if (childDone && (pgid === null || !isProcessGroupAlive(pgid))) return;
 
   const signalGroup = (signal) => {
-    try {
-      if (process.platform !== 'win32' && child.pid) {
-        process.kill(-child.pid, signal);
+    if (pgid !== null) {
+      try {
+        process.kill(-pgid, signal);
         return;
+      } catch {
+        // Fall back to direct child signal if process group already exited.
       }
-    } catch {
-      // Fall back to direct child signal if process group already exited.
     }
     try {
       child.kill(signal);
@@ -335,12 +358,10 @@ async function stopChild(child) {
   };
 
   signalGroup('SIGTERM');
-  const grace = setTimeout(() => signalGroup('SIGKILL'), 2_000);
-  grace.unref();
-  try {
-    await exited;
-  } finally {
-    clearTimeout(grace);
+  const exitedCleanly = await waitForGroupExit(child, pgid, graceMs);
+  if (!exitedCleanly) {
+    signalGroup('SIGKILL');
+    await waitForGroupExit(child, pgid, 500);
   }
 }
 

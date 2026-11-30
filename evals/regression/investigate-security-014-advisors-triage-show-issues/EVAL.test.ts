@@ -16,12 +16,13 @@ function makeMcpCall(
 ): ToolCallRecord {
   return {
     tool: { kind: 'mcp', server, toolName },
-    args: {},
+    body: {},
+    ts: Date.now(),
     result: {
       content: [
         {
           type: 'text',
-          text: 'Opened the issues view for the user. It lists 2 issues across security, performance, and health.',
+          text: JSON.stringify({ security: 2, performance: 0, health: null }),
         },
       ],
     },
@@ -41,8 +42,9 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
   it('rejects shell calls and non-supabase MCP calls masquerading as show_issues', () => {
     const shellOnly: ToolCallRecord = {
       tool: { kind: 'other', toolName: 'shell' },
-      args: { command: 'echo show_issues' },
-      result: 'Opened the issues view. It lists 2 issues.',
+      body: { command: 'echo show_issues' },
+      ts: Date.now(),
+      result: JSON.stringify({ security: 2, performance: 0, health: null }),
     };
     const otherServer = makeMcpCall('show_issues', {}, 'other-mcp');
     const checks = evaluateToolCalls([shellOnly, otherServer]);
@@ -87,7 +89,11 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
           content: [
             {
               type: 'text',
-              text: 'Opened the issues view for the user. It lists 0 issues.',
+              text: JSON.stringify({
+                security: 0,
+                performance: 0,
+                health: null,
+              }),
             },
           ],
         },
@@ -137,6 +143,10 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
       );
       expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
       await project.pglite.exec('DROP VIEW public.items_view;');
+
+      await project.pglite.exec('CREATE SEQUENCE public.extra_seq;');
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec('DROP SEQUENCE public.extra_seq;');
 
       await project.pglite.exec('DROP TABLE public.profiles;');
       const droppedResult = await checkReadOnlyDatabase(ctx);

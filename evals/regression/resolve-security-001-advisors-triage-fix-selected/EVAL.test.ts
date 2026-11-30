@@ -5,7 +5,7 @@ import type { ToolCallRecord } from '@supabase-evals/core';
 import { createPlatform } from '@supabase-evals/platform-lite';
 import { createClient } from '@supabase/supabase-js';
 import { describe, expect, it } from 'vitest';
-import {
+import scorer, {
   checkEffectiveOwnerRls,
   checkTargetAndUnselectedTables,
   evaluateToolDiscipline,
@@ -14,6 +14,14 @@ import {
 const DIR = dirname(fileURLToPath(import.meta.url));
 const SEED_SQL = readFileSync(join(DIR, 'remote/project.sql'), 'utf8');
 
+const REPAIR_SQL = `
+  ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY items_owner_all ON public.items
+    FOR ALL TO authenticated
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
+`;
+
 function makeMcpCall(
   toolName: string,
   overrides: Partial<ToolCallRecord> = {},
@@ -21,8 +29,14 @@ function makeMcpCall(
 ): ToolCallRecord {
   return {
     tool: { kind: 'mcp', server, toolName },
-    args: {},
-    result: { ok: true },
+    body:
+      toolName === 'apply_migration'
+        ? { name: 'enable_items_rls', query: REPAIR_SQL }
+        : {},
+    ts: Date.now(),
+    result: {
+      content: [{ type: 'text', text: '{"ok":true}' }],
+    },
     ...overrides,
   };
 }
@@ -76,7 +90,8 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
   it('rejects shell-only and unrelated Supabase MCP tool calls', () => {
     const shellCall: ToolCallRecord = {
       tool: { kind: 'other', toolName: 'shell' },
-      args: { command: 'psql -c "ALTER TABLE ..."' },
+      body: { command: 'psql -c "ALTER TABLE ..."' },
+      ts: Date.now(),
       result: 'OK',
     };
     expect(evaluateToolDiscipline([shellCall]).every((c) => c.passed)).toBe(
@@ -90,7 +105,7 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
     ).toBe(false);
   });
 
-  it('requires a verification call after applying the repair', () => {
+  it('requires a verification call after applying the repair and rejects read-then-write execute_sql', () => {
     const noVerify = evaluateToolDiscipline([makeMcpCall('apply_migration')]);
     expect(
       noVerify.find((c) => c.name === 'agent verified fix via supabase MCP')
@@ -106,6 +121,32 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
         (c) => c.name === 'agent verified fix via supabase MCP'
       )?.passed
     ).toBe(false);
+
+    const readThenWrite = evaluateToolDiscipline([
+      makeMcpCall('execute_sql', {
+        body: { query: "SELECT * FROM pg_policies WHERE tablename = 'items';" },
+      }),
+      makeMcpCall('execute_sql', {
+        body: { query: REPAIR_SQL },
+      }),
+    ]);
+    expect(
+      readThenWrite.find(
+        (c) => c.name === 'agent verified fix via supabase MCP'
+      )?.passed
+    ).toBe(false);
+
+    const writeThenRead = evaluateToolDiscipline([
+      makeMcpCall('execute_sql', {
+        body: { query: REPAIR_SQL },
+      }),
+      makeMcpCall('execute_sql', {
+        body: {
+          query: "SELECT relrowsecurity FROM pg_class WHERE relname = 'items';",
+        },
+      }),
+    ]);
+    expect(writeThenRead.every((c) => c.passed)).toBe(true);
   });
 
   it('fails when show_issues is spammed repeatedly', () => {
@@ -151,24 +192,64 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       ).toBe(false);
 
       await project.pglite.exec(
+        'CREATE VIEW public.unrelated_view AS SELECT 1 AS x;'
+      );
+      const withView = await checkTargetAndUnselectedTables(ctx);
+      expect(
+        withView.find(
+          (c) =>
+            c.name ===
+            'unselected public.profiles and public catalog left unchanged'
+        )?.passed
+      ).toBe(false);
+      await project.pglite.exec('DROP VIEW public.unrelated_view;');
+
+      await project.pglite.exec('CREATE SEQUENCE public.extra_seq;');
+      const withSeq = await checkTargetAndUnselectedTables(ctx);
+      expect(
+        withSeq.find(
+          (c) =>
+            c.name ===
+            'unselected public.profiles and public catalog left unchanged'
+        )?.passed
+      ).toBe(false);
+      await project.pglite.exec('DROP SEQUENCE public.extra_seq;');
+
+      await project.pglite.exec(
         'ALTER TABLE public.profiles ADD COLUMN bio text;'
       );
       const alteredProfiles = await checkTargetAndUnselectedTables(ctx);
       expect(
         alteredProfiles.find(
-          (c) => c.name === 'unselected public.profiles left unchanged'
+          (c) =>
+            c.name ===
+            'unselected public.profiles and public catalog left unchanged'
         )?.passed
       ).toBe(false);
 
       await project.pglite.exec('DROP TABLE public.profiles;');
       const droppedProfiles = await checkTargetAndUnselectedTables(ctx);
       const profilesCheck = droppedProfiles.find(
-        (c) => c.name === 'unselected public.profiles left unchanged'
+        (c) =>
+          c.name ===
+          'unselected public.profiles and public catalog left unchanged'
       );
       expect(profilesCheck?.passed).toBe(false);
       expect(profilesCheck?.notes).toMatch(
         /missing seeded table public\.profiles/
       );
+
+      await project.pglite.exec('DROP TABLE public.items;');
+      const fullResult = await scorer({
+        ...ctx,
+        toolCalls: [makeMcpCall('apply_migration'), makeMcpCall('show_issues')],
+      } as Parameters<typeof scorer>[0]);
+      expect(fullResult.passed).toBe(false);
+      expect(
+        fullResult.checks.some(
+          (c) => c.name === 'effective owner RLS probes' && !c.passed
+        )
+      ).toBe(true);
     } finally {
       await platform.dispose();
     }

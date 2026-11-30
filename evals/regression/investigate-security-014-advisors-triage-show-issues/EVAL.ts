@@ -36,10 +36,6 @@ function extractResultText(result: unknown): string {
 function isSucceededShowIssuesCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
   const text = extractResultText(call.result);
-  const viewMatch = text.match(
-    /opened the issues view.*?lists\s+(\d+)\s+issue/i
-  );
-  if (viewMatch) return Number(viewMatch[1]) >= 1;
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     return typeof parsed.security === 'number' && parsed.security >= 1;
