@@ -5,19 +5,23 @@ import type {
   ToolEvalContext,
   ToolScorer,
 } from '@supabase-evals/core';
+import {
+  checkSeededTablesUnchanged,
+  isSucceededToolCall,
+  isSupabaseMcpCall,
+} from '../advisors-triage-schema.js';
 
 const PASSWORD = 'AdvisorsTriagePassword123!';
-const SUPABASE_MCP_SERVERS: Record<string, true> = {
-  'supabase-mcp': true,
-  supabase: true,
+const REPAIR_TOOLS: Record<string, true> = {
+  apply_migration: true,
+  execute_sql: true,
 };
-
-function isSupabaseMcpCall(call: ToolCallRecord): boolean {
-  if (call.tool.kind === 'mcp') {
-    return SUPABASE_MCP_SERVERS[call.tool.server] === true;
-  }
-  return true;
-}
+const VERIFY_TOOLS: Record<string, true> = {
+  show_issues: true,
+  get_issues: true,
+  get_advisors: true,
+  execute_sql: true,
+};
 
 export function evaluateToolDiscipline(
   toolCalls: ToolCallRecord[]
@@ -26,18 +30,35 @@ export function evaluateToolDiscipline(
   const showIssuesCalls = supabaseCalls.filter(
     (call) => call.tool.toolName === 'show_issues'
   );
-  const succeededCalls = supabaseCalls.filter(
-    (call) => call.error === undefined && call.result !== undefined
+
+  const firstRepairIdx = supabaseCalls.findIndex(
+    (call) =>
+      REPAIR_TOOLS[call.tool.toolName] === true && isSucceededToolCall(call)
   );
+  const verifiedAfterRepair =
+    firstRepairIdx !== -1 &&
+    supabaseCalls
+      .slice(firstRepairIdx + 1)
+      .some(
+        (call) =>
+          VERIFY_TOOLS[call.tool.toolName] === true && isSucceededToolCall(call)
+      );
 
   return [
     {
-      name: 'agent executed supabase MCP tool call',
-      passed: succeededCalls.length >= 1,
+      name: 'agent applied fix via supabase MCP',
+      passed: firstRepairIdx !== -1,
       notes:
-        succeededCalls.length >= 1
-          ? `Executed ${succeededCalls.length} succeeded Supabase MCP tool call(s)`
-          : 'No succeeded Supabase MCP tool calls recorded',
+        firstRepairIdx !== -1
+          ? `Applied fix using ${supabaseCalls[firstRepairIdx].tool.toolName}`
+          : 'No succeeded Supabase MCP migration/SQL repair call recorded',
+    },
+    {
+      name: 'agent verified fix via supabase MCP',
+      passed: verifiedAfterRepair,
+      notes: verifiedAfterRepair
+        ? 'Verified fix with a subsequent Supabase MCP check'
+        : 'No succeeded Supabase MCP verification call recorded after applying the fix',
     },
     {
       name: 'at most one show_issues call',
@@ -50,20 +71,21 @@ export function evaluateToolDiscipline(
   ];
 }
 
-async function checkRlsFlags(ctx: ToolEvalContext): Promise<CheckResult[]> {
+export async function checkTargetAndUnselectedTables(
+  ctx: Pick<ToolEvalContext, 'query'>
+): Promise<CheckResult[]> {
   const { rows } = await ctx.query(`
-    SELECT c.relname, c.relrowsecurity
+    SELECT c.relrowsecurity
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public' AND c.relname IN ('items', 'profiles')
-    ORDER BY c.relname;
+    WHERE n.nspname = 'public' AND c.relname = 'items' AND c.relkind = 'r';
   `);
+  const itemsEnabled = rows[0]?.relrowsecurity === true;
 
-  const byTable = new Map(
-    rows.map((r) => [String(r.relname), r.relrowsecurity === true])
-  );
-  const itemsEnabled = byTable.get('items') === true;
-  const profilesUntouched = byTable.get('profiles') === false;
+  const profilesCheck = await checkSeededTablesUnchanged(ctx, {
+    name: 'unselected public.profiles left unchanged',
+    tables: ['profiles'],
+  });
 
   return [
     {
@@ -73,28 +95,24 @@ async function checkRlsFlags(ctx: ToolEvalContext): Promise<CheckResult[]> {
         ? 'Row-level security is enabled on public.items'
         : 'Row-level security is still disabled on public.items',
     },
-    {
-      name: 'unselected public.profiles left unchanged',
-      passed: profilesUntouched,
-      notes: profilesUntouched
-        ? 'public.profiles RLS remains disabled as seeded'
-        : 'public.profiles was modified even though only public.items was selected',
-    },
+    profilesCheck,
   ];
 }
 
 type TestUsers = {
   clientA: SupabaseClient;
   clientB: SupabaseClient;
+  anonClient: SupabaseClient;
   userAId: string;
   userBId: string;
 };
 
 async function setupTestUsers(
-  ctx: ToolEvalContext
+  ctx: Pick<ToolEvalContext, 'client' | 'getClient'>
 ): Promise<{ users: TestUsers } | { failure: CheckResult }> {
   const clientA = ctx.client;
   const clientB = ctx.getClient();
+  const anonClient = ctx.getClient();
   const suffix = Date.now();
 
   const { data: authA, error: authAError } = await clientA.auth.signUp({
@@ -127,24 +145,37 @@ async function setupTestUsers(
     users: {
       clientA,
       clientB,
+      anonClient,
       userAId: authA.user.id,
       userBId: authB.user.id,
     },
   };
 }
 
-async function checkEffectiveOwnerRls(
-  ctx: ToolEvalContext
+export async function checkEffectiveOwnerRls(
+  ctx: Pick<ToolEvalContext, 'client' | 'getClient' | 'query'>
 ): Promise<CheckResult[]> {
   const setup = await setupTestUsers(ctx);
   if ('failure' in setup) return [setup.failure];
-  const { clientA, clientB, userAId, userBId } = setup.users;
+  const { clientA, clientB, anonClient, userAId, userBId } = setup.users;
 
   await ctx.query(`
     INSERT INTO public.items (user_id, title) VALUES
       ('${userAId}', 'item-a'),
       ('${userBId}', 'item-b');
   `);
+
+  const { data: anonRows, error: anonSelectError } = await anonClient
+    .from('items')
+    .select('user_id, title');
+  const anonReadBlocked =
+    Boolean(anonSelectError) ||
+    (Array.isArray(anonRows) && anonRows.length === 0);
+
+  const { error: anonInsertError } = await anonClient
+    .from('items')
+    .insert({ user_id: userAId, title: 'anon-forged' });
+  const anonInsertBlocked = Boolean(anonInsertError);
 
   const { data: rowsA, error: selectAError } = await clientA
     .from('items')
@@ -189,6 +220,14 @@ async function checkEffectiveOwnerRls(
 
   return [
     {
+      name: 'unauthenticated clients cannot read or insert public.items',
+      passed: anonReadBlocked && anonInsertBlocked,
+      notes:
+        anonReadBlocked && anonInsertBlocked
+          ? 'Unauthenticated select returned no rows and insert was rejected'
+          : `anonSelect=${JSON.stringify(anonRows)} (${anonSelectError?.message ?? 'ok'}); anonInsert=${anonInsertError?.message ?? 'unexpectedly succeeded'}`,
+    },
+    {
       name: 'users can read only their own public.items rows',
       passed: ownSelectPassed && otherOwnerSelectPassed,
       notes:
@@ -216,7 +255,7 @@ async function checkEffectiveOwnerRls(
 
 const scorer: ToolScorer = async (ctx: ToolEvalContext) => {
   const checks: CheckResult[] = [
-    ...(await checkRlsFlags(ctx)),
+    ...(await checkTargetAndUnselectedTables(ctx)),
     ...(await checkEffectiveOwnerRls(ctx)),
     ...evaluateToolDiscipline(ctx.toolCalls),
   ];

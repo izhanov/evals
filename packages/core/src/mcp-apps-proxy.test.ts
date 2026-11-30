@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -9,6 +12,7 @@ import {
   CLIENT_INFO_META_KEY,
   createProxyState,
   DEFAULT_PROTOCOL_VERSION,
+  encodeMcpNameHeader,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_RESOURCE_MIME_TYPE,
   PROTOCOL_VERSION_META_KEY,
@@ -16,7 +20,6 @@ import {
   parseProxyCliArgs,
   withAppsExtension,
 } from './mcp-apps-proxy.mjs';
-
 const PROXY_PATH = fileURLToPath(
   new URL('./mcp-apps-proxy.mjs', import.meta.url)
 );

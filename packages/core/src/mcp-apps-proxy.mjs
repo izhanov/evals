@@ -15,6 +15,8 @@ export const DEFAULT_PROTOCOL_VERSION = '2026-07-28';
 const DEFAULT_SECRET_URL_TEMPLATE =
   'https://supabase.com/dashboard/mcp/secrets?ref={ref}&name={name}';
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const BASE64_SENTINEL_PREFIX = '=?base64?';
+const BASE64_SENTINEL_SUFFIX = '?=';
 const LISTENING_LINE_RE =
   /Supabase MCP server listening on (http:\/\/127\.0\.0\.1:\d+\/mcp)\s*$/;
 
@@ -64,17 +66,23 @@ export function createProxyState() {
   };
 }
 
+export function encodeMcpNameHeader(value) {
+  const isPlainAscii = /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(value);
+  const isSentinelLiteral =
+    value.startsWith(BASE64_SENTINEL_PREFIX) &&
+    value.endsWith(BASE64_SENTINEL_SUFFIX);
+  if (isPlainAscii && !isSentinelLiteral) {
+    return value;
+  }
+  return `${BASE64_SENTINEL_PREFIX}${Buffer.from(value, 'utf8').toString('base64')}${BASE64_SENTINEL_SUFFIX}`;
+}
+
 function resolveMcpNameHeader(method, params) {
   if (!Object.hasOwn(MCP_NAME_HEADER_SOURCE, method)) return undefined;
   const field = MCP_NAME_HEADER_SOURCE[method];
   const value = isRecord(params) ? params[field] : undefined;
   if (typeof value !== 'string') return undefined;
-  // RFC 9110 visible ASCII without leading/trailing OWS passes through directly;
-  // otherwise use the MCP v2 Base64 sentinel format (`b64:<base64>`).
-  if (/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(value)) {
-    return value;
-  }
-  return `b64:${Buffer.from(value, 'utf8').toString('base64')}`;
+  return encodeMcpNameHeader(value);
 }
 
 export function buildProxiedRequest(message, state) {
@@ -219,6 +227,16 @@ function isJsonRpcResponseFor(value, id) {
   );
 }
 
+function isValidServerNotification(value) {
+  return (
+    isRecord(value) &&
+    value.jsonrpc === '2.0' &&
+    value.id === undefined &&
+    typeof value.method === 'string' &&
+    value.method.length > 0
+  );
+}
+
 function makeJsonRpcError(id, code, message) {
   return {
     jsonrpc: '2.0',
@@ -227,7 +245,7 @@ function makeJsonRpcError(id, code, message) {
   };
 }
 
-function waitForChildUrl(child, timeoutMs = 30_000) {
+function waitForChildUrl(child, timeoutMs = 30_000, signal) {
   return new Promise((resolve, reject) => {
     let stderrBuf = '';
     let settled = false;
@@ -239,7 +257,15 @@ function waitForChildUrl(child, timeoutMs = 30_000) {
       rl.close();
       child.off('error', onError);
       child.off('exit', onExit);
+      signal?.removeEventListener('abort', onAbort);
       fn(value);
+    };
+
+    const onAbort = () => {
+      finish(
+        reject,
+        new Error('mcp-apps-proxy: interrupted while waiting for readiness')
+      );
     };
 
     const onError = (err) => {
@@ -249,8 +275,8 @@ function waitForChildUrl(child, timeoutMs = 30_000) {
       );
     };
 
-    const onExit = (code, signal) => {
-      const detail = signal ? `signal ${signal}` : `code ${code}`;
+    const onExit = (code, exitSignal) => {
+      const detail = exitSignal ? `signal ${exitSignal}` : `code ${code}`;
       finish(
         reject,
         new Error(
@@ -280,6 +306,11 @@ function waitForChildUrl(child, timeoutMs = 30_000) {
 
     child.on('error', onError);
     child.on('exit', onExit);
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -338,7 +369,31 @@ export async function runProxy(argv) {
   });
 
   const inFlight = new Map();
+  const pending = new Set();
+  const startupController = new AbortController();
+  let rl = null;
   let childDeadReason = null;
+  let shuttingDown = null;
+
+  const shutdown = (exitCode = 0) => {
+    if (shuttingDown) return shuttingDown;
+    shuttingDown = (async () => {
+      startupController.abort();
+      rl?.close();
+      for (const controller of inFlight.values()) {
+        controller.abort(new Error('proxy shutting down'));
+      }
+      await Promise.allSettled(pending);
+      await stopChild(child);
+      process.exit(exitCode);
+    })();
+    return shuttingDown;
+  };
+
+  const onSigTerm = () => void shutdown(0);
+  const onSigInt = () => void shutdown(0);
+  process.on('SIGTERM', onSigTerm);
+  process.on('SIGINT', onSigInt);
 
   child.on('exit', (code, signal) => {
     childDeadReason = signal ? `signal ${signal}` : `code ${code}`;
@@ -349,8 +404,14 @@ export async function runProxy(argv) {
 
   let baseUrl;
   try {
-    baseUrl = await waitForChildUrl(child);
+    baseUrl = await waitForChildUrl(child, 30_000, startupController.signal);
   } catch (err) {
+    if (shuttingDown) {
+      await shuttingDown;
+      return;
+    }
+    process.off('SIGTERM', onSigTerm);
+    process.off('SIGINT', onSigInt);
     await stopChild(child);
     throw err;
   }
@@ -369,12 +430,30 @@ export async function runProxy(argv) {
     process.stdout.write(`${JSON.stringify(msg)}\n`);
   };
 
-  const forwardRequest = async (message) => {
-    const proxied = buildProxiedRequest(message, state);
-    if (proxied.skip) return;
-
+  const forwardRequest = async (message, controller) => {
     const hasId = isRecord(message) && message.id !== undefined;
     const reqId = hasId ? message.id : undefined;
+
+    if (controller?.signal.aborted) {
+      if (hasId && controller.signal.reason !== 'cancelled') {
+        const reason = controller.signal.reason;
+        writeMessage(
+          makeJsonRpcError(
+            reqId,
+            -32603,
+            reason instanceof Error ? reason.message : String(reason)
+          )
+        );
+      }
+      if (hasId && inFlight.get(reqId) === controller) inFlight.delete(reqId);
+      return;
+    }
+
+    const proxied = buildProxiedRequest(message, state);
+    if (proxied.skip) {
+      if (hasId && inFlight.get(reqId) === controller) inFlight.delete(reqId);
+      return;
+    }
 
     if (childDeadReason !== null) {
       if (hasId) {
@@ -386,16 +465,16 @@ export async function runProxy(argv) {
           )
         );
       }
+      if (hasId && inFlight.get(reqId) === controller) inFlight.delete(reqId);
       return;
     }
 
-    const controller = new AbortController();
+    const activeController = controller ?? new AbortController();
     const timeout = setTimeout(() => {
-      controller.abort(
+      activeController.abort(
         new Error(`HTTP MCP request timed out after ${requestTimeoutMs}ms`)
       );
     }, requestTimeoutMs);
-    if (hasId) inFlight.set(reqId, controller);
 
     try {
       const response = await fetch(endpoint, {
@@ -407,7 +486,7 @@ export async function runProxy(argv) {
           ...proxied.headers,
         },
         body: JSON.stringify(proxied.body),
-        signal: controller.signal,
+        signal: activeController.signal,
       });
 
       const contentType = response.headers.get('content-type') ?? '';
@@ -465,9 +544,15 @@ export async function runProxy(argv) {
       let replied = false;
       for (const item of parsed) {
         if (hasId && isJsonRpcResponseFor(item, reqId)) {
-          replied = true;
+          if (!replied) {
+            replied = true;
+            writeMessage(item);
+          }
+          continue;
         }
-        writeMessage(item);
+        if (isValidServerNotification(item)) {
+          writeMessage(item);
+        }
       }
       if (hasId && !replied) {
         writeMessage(
@@ -479,7 +564,7 @@ export async function runProxy(argv) {
         );
       }
     } catch (err) {
-      if (hasId && !controller.signal.aborted) {
+      if (hasId && !activeController.signal.aborted) {
         writeMessage(
           makeJsonRpcError(
             reqId,
@@ -487,8 +572,8 @@ export async function runProxy(argv) {
             err instanceof Error ? err.message : String(err)
           )
         );
-      } else if (hasId && controller.signal.reason !== 'cancelled') {
-        const reason = controller.signal.reason;
+      } else if (hasId && activeController.signal.reason !== 'cancelled') {
+        const reason = activeController.signal.reason;
         const msg =
           reason instanceof Error
             ? reason.message
@@ -501,35 +586,23 @@ export async function runProxy(argv) {
       }
     } finally {
       clearTimeout(timeout);
-      if (hasId) inFlight.delete(reqId);
+      if (hasId && inFlight.get(reqId) === activeController) {
+        inFlight.delete(reqId);
+      }
     }
   };
 
   let initPromise = Promise.resolve();
-  const pending = new Set();
 
   const track = (promise) => {
     pending.add(promise);
     promise.finally(() => pending.delete(promise));
   };
 
-  const rl = createInterface({
+  rl = createInterface({
     input: process.stdin,
     crlfDelay: Number.POSITIVE_INFINITY,
   });
-
-  const shutdown = async (exitCode = 0) => {
-    rl.close();
-    for (const controller of inFlight.values()) {
-      controller.abort(new Error('proxy shutting down'));
-    }
-    await Promise.allSettled(pending);
-    await stopChild(child);
-    process.exit(exitCode);
-  };
-
-  process.on('SIGTERM', () => void shutdown(0));
-  process.on('SIGINT', () => void shutdown(0));
 
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -559,18 +632,32 @@ export async function runProxy(argv) {
       return;
     }
 
+    const controller =
+      isRecord(message) && message.id !== undefined
+        ? new AbortController()
+        : null;
+    if (controller) {
+      inFlight.set(message.id, controller);
+    }
+
     if (isRecord(message) && message.method === 'initialize') {
-      initPromise = initPromise.then(() => forwardRequest(message));
+      initPromise = initPromise.then(() => forwardRequest(message, controller));
       track(initPromise);
       return;
     }
 
-    const work = initPromise.then(() => forwardRequest(message));
+    const work = initPromise.then(() => forwardRequest(message, controller));
     track(work);
   });
 
   await once(rl, 'close');
+  if (shuttingDown) {
+    await shuttingDown;
+    return;
+  }
   await Promise.allSettled(pending);
+  process.off('SIGTERM', onSigTerm);
+  process.off('SIGINT', onSigInt);
   await stopChild(child);
 }
 
