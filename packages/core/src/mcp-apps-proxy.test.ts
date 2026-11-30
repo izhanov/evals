@@ -418,4 +418,270 @@ describe('mcp-apps-proxy stdio-to-HTTP', () => {
     }
     expect(stderr).toBe('');
   });
+
+  it('encodes Mcp-Name using the SDK 2.0.0 base64 sentinel for non-ASCII, whitespace, and literal sentinels', () => {
+    const decodeSdkSentinel = (header: string): string => {
+      if (header.startsWith('=?base64?') && header.endsWith('?=')) {
+        return Buffer.from(header.slice(9, -2), 'base64').toString('utf8');
+      }
+      return header;
+    };
+
+    expect(encodeMcpNameHeader('show_issues')).toBe('show_issues');
+    for (const raw of [
+      'file:///café.txt',
+      ' show_issues ',
+      '=?base64?Zm9v?=',
+    ]) {
+      const encoded = encodeMcpNameHeader(raw);
+      expect(encoded.startsWith('=?base64?')).toBe(true);
+      expect(encoded.endsWith('?=')).toBe(true);
+      expect(decodeSdkSentinel(encoded)).toBe(raw);
+    }
+  });
+
+  it('never forwards a mismatched-id HTTP response onto another concurrent request', async () => {
+    const stubServerScript = `
+      import { createServer } from 'node:http';
+      const server = createServer(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (body.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { ok: true } }));
+          return;
+        }
+        if (body.id === 10) {
+          // Wrong id for request 10.
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: 11, result: { bogus: true } }));
+          return;
+        }
+        if (body.id === 11) {
+          await new Promise((r) => setTimeout(r, 80));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: 11, result: { real: true } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }));
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        console.error(\`Supabase MCP server listening on http://127.0.0.1:\${addr.port}/mcp\`);
+      });
+    `;
+
+    const child = spawn(
+      process.execPath,
+      [
+        PROXY_PATH,
+        '--access-token',
+        'test-token',
+        '--',
+        process.execPath,
+        '--input-type=module',
+        '-e',
+        stubServerScript,
+        '--',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const lines: Array<Record<string, unknown>> = [];
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => lines.push(JSON.parse(line)));
+
+    try {
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`
+      );
+      await new Promise<void>((resolve) => {
+        const check = () =>
+          lines.length >= 1 ? resolve() : setTimeout(check, 10);
+        check();
+      });
+
+      child.stdin.write(
+        [
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 10,
+            method: 'tools/list',
+            params: {},
+          }),
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 11,
+            method: 'tools/list',
+            params: {},
+          }),
+        ].join('\n') + '\n'
+      );
+      await new Promise<void>((resolve) => {
+        const check = () =>
+          lines.length >= 3 ? resolve() : setTimeout(check, 10);
+        check();
+      });
+
+      const res10 = lines.filter((m) => m.id === 10);
+      const res11 = lines.filter((m) => m.id === 11);
+      expect(res10).toHaveLength(1);
+      expect(res10[0]).toHaveProperty('error');
+      expect(res11).toHaveLength(1);
+      expect(res11[0].result).toEqual({ real: true });
+    } finally {
+      child.stdin.end();
+      await once(child, 'exit');
+    }
+  });
+
+  it('prevents a coalesced cancelled request from reaching HTTP or emitting a response', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'mcp-proxy-cancel-'));
+    const logPath = join(tmpDir, 'received.jsonl');
+    const stubServerScript = `
+      import { appendFileSync } from 'node:fs';
+      import { createServer } from 'node:http';
+      const logPath = ${JSON.stringify(logPath)};
+      const server = createServer(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        appendFileSync(logPath, JSON.stringify({ id: body.id, method: body.method }) + '\\n');
+        if (body.method === 'initialize') {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { ok: true } }));
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        console.error(\`Supabase MCP server listening on http://127.0.0.1:\${addr.port}/mcp\`);
+      });
+    `;
+
+    const child = spawn(
+      process.execPath,
+      [
+        PROXY_PATH,
+        '--access-token',
+        'test-token',
+        '--',
+        process.execPath,
+        '--input-type=module',
+        '-e',
+        stubServerScript,
+        '--',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const lines: Array<Record<string, unknown>> = [];
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => lines.push(JSON.parse(line)));
+
+    try {
+      child.stdin.write(
+        [
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {},
+          }),
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'show_issues', arguments: {} },
+          }),
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'notifications/cancelled',
+            params: { requestId: 2 },
+          }),
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/list',
+            params: {},
+          }),
+        ].join('\n') + '\n'
+      );
+      await new Promise<void>((resolve) => {
+        const check = () =>
+          lines.length >= 2 ? resolve() : setTimeout(check, 10);
+        check();
+      });
+      // Give any stray dispatch a chance to land before closing stdin.
+      await new Promise((r) => setTimeout(r, 60));
+      child.stdin.end();
+      await once(child, 'exit');
+
+      expect(lines.map((m) => m.id)).toEqual([1, 3]);
+      const received = readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { id: number; method: string });
+      expect(received.map((r) => r.id)).toEqual([1, 3]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reaps the detached child when terminated with SIGTERM before readiness', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'mcp-proxy-sigterm-'));
+    const pidPath = join(tmpDir, 'child.pid');
+    const neverReadyScript = `
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `;
+
+    const proxy = spawn(
+      process.execPath,
+      [
+        PROXY_PATH,
+        '--access-token',
+        'test-token',
+        '--',
+        process.execPath,
+        '--input-type=module',
+        '-e',
+        neverReadyScript,
+        '--',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    try {
+      let childPid = 0;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          const raw = readFileSync(pidPath, 'utf8').trim();
+          if (raw) {
+            childPid = Number(raw);
+            break;
+          }
+        } catch {
+          // Child has not written pid file yet.
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(childPid).toBeGreaterThan(0);
+
+      proxy.kill('SIGTERM');
+      await once(proxy, 'exit');
+
+      let alive = true;
+      try {
+        process.kill(childPid, 0);
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

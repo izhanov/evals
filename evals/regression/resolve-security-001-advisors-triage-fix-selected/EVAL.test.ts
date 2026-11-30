@@ -116,4 +116,59 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       checks.find((c) => c.name === 'at most one show_issues call')?.passed
     ).toBe(false);
   });
+
+  it('enforces owner-only RLS, rejects anon SELECT exposure, and detects altered/dropped profiles on platform-lite', async () => {
+    const { platform, project, ctx } = await createPlatformCtx('res-ref');
+    try {
+      await project.pglite.exec(`
+        ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY items_owner_all ON public.items
+          FOR ALL TO authenticated
+          USING (auth.uid() = user_id)
+          WITH CHECK (auth.uid() = user_id);
+      `);
+
+      const tableChecks = await checkTargetAndUnselectedTables(ctx);
+      expect(tableChecks.every((c) => c.passed)).toBe(true);
+
+      const rlsChecks = await checkEffectiveOwnerRls(ctx);
+      expect(rlsChecks.every((c) => c.passed)).toBe(true);
+
+      await project.pglite.exec(`
+        CREATE POLICY items_anon_leak ON public.items
+          FOR SELECT TO anon
+          USING (true);
+      `);
+      const leakedChecks = await checkEffectiveOwnerRls(ctx);
+      expect(
+        leakedChecks.find(
+          (c) =>
+            c.name ===
+            'unauthenticated clients cannot read or insert public.items'
+        )?.passed
+      ).toBe(false);
+
+      await project.pglite.exec(
+        'ALTER TABLE public.profiles ADD COLUMN bio text;'
+      );
+      const alteredProfiles = await checkTargetAndUnselectedTables(ctx);
+      expect(
+        alteredProfiles.find(
+          (c) => c.name === 'unselected public.profiles left unchanged'
+        )?.passed
+      ).toBe(false);
+
+      await project.pglite.exec('DROP TABLE public.profiles;');
+      const droppedProfiles = await checkTargetAndUnselectedTables(ctx);
+      const profilesCheck = droppedProfiles.find(
+        (c) => c.name === 'unselected public.profiles left unchanged'
+      );
+      expect(profilesCheck?.passed).toBe(false);
+      expect(profilesCheck?.notes).toMatch(
+        /missing seeded table public\.profiles/
+      );
+    } finally {
+      await platform.dispose();
+    }
+  });
 });

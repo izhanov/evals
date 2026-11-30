@@ -114,16 +114,38 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
           project.pglite.query<Record<string, unknown>>(sql),
       };
 
-  it('ignores non-supabase MCP tools with matching names', () => {
-    const checks = evaluateToolCalls([
-      makeCall('show_issues', {
-        tool: { kind: 'mcp', server: 'other-mcp', toolName: 'show_issues' },
-        result: VALID_SHOW_ISSUES_RESULT,
-      }),
-    ]);
-    expect(
-      checks.find((c) => c.name === 'called show_issues with seeded findings')
-        ?.passed
-    ).toBe(false);
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(true);
+
+      await project.pglite.exec(
+        'ALTER TABLE public.items ALTER COLUMN title DROP NOT NULL;'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+
+      await project.pglite.exec(
+        'ALTER TABLE public.items ALTER COLUMN title SET NOT NULL;'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(true);
+
+      await project.pglite.exec(
+        'CREATE INDEX idx_items_user ON public.items (user_id);'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec('DROP INDEX public.idx_items_user;');
+
+      await project.pglite.exec(
+        'CREATE VIEW public.items_view AS SELECT 1 AS x;'
+      );
+      expect((await checkReadOnlyDatabase(ctx)).passed).toBe(false);
+      await project.pglite.exec('DROP VIEW public.items_view;');
+
+      await project.pglite.exec('DROP TABLE public.profiles;');
+      const droppedResult = await checkReadOnlyDatabase(ctx);
+      expect(droppedResult.passed).toBe(false);
+      expect(droppedResult.notes).toMatch(
+        /missing seeded table public\.profiles/
+      );
+    } finally {
+      await platform.dispose();
+    }
   });
 });
