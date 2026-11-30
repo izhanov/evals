@@ -27,7 +27,10 @@ function makeMcpCall(
       ],
       _meta: {
         'supabase.com/view': {
-          page: { counts: { security: 2, performance: 0, health: 0 } },
+          page: {
+            issues: [{ id: 'rls-disabled-items', category: 'security' }],
+            counts: { security: 2, performance: 0, health: 0 },
+          },
         },
       },
     },
@@ -142,13 +145,32 @@ describe('investigate-security-014-advisors-triage-show-issues scorer', () => {
           content: [
             {
               type: 'text',
+              text: 'Opened the issues view for the user. It lists 1 issue across security, performance, and health.',
+            },
+          ],
+          _meta: {
+            'supabase.com/view': {
+              page: {
+                issues: [{ id: 'perf-1', category: 'performance' }],
+                counts: { security: 2, performance: 1, health: 0 },
+              },
+            },
+          },
+        },
+      }),
+      makeMcpCall('show_issues', {
+        body: { type: 'all' },
+        result: {
+          content: [
+            {
+              type: 'text',
               text: 'Opened the issues view for the user. It lists 0 issues.',
             },
           ],
           _meta: {
             'supabase.com/view': {
               page: {
-                items: [],
+                issues: [],
                 counts: { security: 2, performance: 0, health: 0 },
               },
             },

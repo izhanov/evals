@@ -150,12 +150,26 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       makeMcpCall('execute_sql', {
         body: {
           query:
-            "SELECT relrowsecurity AS items FROM pg_class WHERE relname = 'profiles';",
+            "SELECT 'items' AS label, relrowsecurity FROM pg_class WHERE relname = 'profiles';",
         },
       }),
       makeMcpCall('get_advisors', { body: { type: 'performance' } }),
       makeMcpCall('get_issues', { body: { type: 'performance' } }),
       makeMcpCall('show_issues', { body: { type: 'performance' } }),
+      makeMcpCall('get_issues', {
+        body: { type: 'security' },
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                issues: [],
+                checks: { security: { status: 'unavailable' } },
+              }),
+            },
+          ],
+        },
+      }),
     ]) {
       const res = evaluateToolDiscipline([
         makeMcpCall('apply_migration'),
@@ -169,8 +183,24 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
 
     for (const goodVerify of [
       makeMcpCall('show_issues', { body: { type: 'all' } }),
-      makeMcpCall('get_issues', { body: { type: 'all' } }),
+      makeMcpCall('get_issues', {
+        body: { type: 'all' },
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                issues: [],
+                checks: { security: { status: 'ready' } },
+              }),
+            },
+          ],
+        },
+      }),
       makeMcpCall('get_advisors', { body: { type: 'security' } }),
+      makeMcpCall('execute_sql', {
+        body: { query: 'SELECT * FROM "public"."items" LIMIT 1;' },
+      }),
     ]) {
       expect(
         evaluateToolDiscipline([

@@ -35,7 +35,7 @@ function isRepairCall(call: ToolCallRecord): boolean {
 }
 
 const ITEMS_SQL_TARGET_RE =
-  /(?:\b(?:from|join)\s+(?:public\.)?items\b|'items'|\bpublic\.items\b)/i;
+  /(?:\b(?:from|join)\s+(?:"?public"?\.)?"?items"?\b|\b(?:relname|tablename|table_name)\s*=\s*'items'|\bto_regclass\s*\(\s*'[^']*\bitems\b[^']*'\s*\))/i;
 
 function includesSecurityScope(
   toolName: string,
@@ -51,6 +51,54 @@ function includesSecurityScope(
   return true;
 }
 
+function isSecurityCheckUnavailable(result: unknown): boolean {
+  if (typeof result !== 'object' || result === null) return false;
+  const record = result as Record<string, unknown>;
+  const isUnavailableStatus = (value: unknown): boolean => {
+    if (value === 'unavailable' || value === 'error') return true;
+    if (typeof value === 'object' && value !== null) {
+      const status = (value as Record<string, unknown>).status;
+      return status === 'unavailable' || status === 'error';
+    }
+    return false;
+  };
+  const checkChecksObj = (obj: unknown): boolean => {
+    if (typeof obj !== 'object' || obj === null) return false;
+    const checks = (obj as Record<string, unknown>).checks;
+    if (typeof checks !== 'object' || checks === null) return false;
+    return isUnavailableStatus((checks as Record<string, unknown>).security);
+  };
+  if (checkChecksObj(record)) return true;
+  const meta = record._meta;
+  if (typeof meta === 'object' && meta !== null) {
+    for (const value of Object.values(meta as Record<string, unknown>)) {
+      if (typeof value !== 'object' || value === null) continue;
+      const v = value as Record<string, unknown>;
+      if (checkChecksObj(v) || checkChecksObj(v.page)) return true;
+      if (isUnavailableStatus(v.security)) return true;
+    }
+  }
+  if (Array.isArray(record.content)) {
+    for (const part of record.content) {
+      if (
+        typeof part === 'object' &&
+        part !== null &&
+        typeof (part as Record<string, unknown>).text === 'string'
+      ) {
+        try {
+          const parsed = JSON.parse(
+            String((part as Record<string, unknown>).text)
+          );
+          if (checkChecksObj(parsed)) return true;
+        } catch {
+          // Plain text summary, not JSON.
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function isVerificationCall(call: ToolCallRecord): boolean {
   if (!isSucceededToolCall(call)) return false;
   if (
@@ -58,7 +106,10 @@ function isVerificationCall(call: ToolCallRecord): boolean {
     call.tool.toolName === 'get_issues' ||
     call.tool.toolName === 'get_advisors'
   ) {
-    return includesSecurityScope(call.tool.toolName, call.body);
+    return (
+      includesSecurityScope(call.tool.toolName, call.body) &&
+      !isSecurityCheckUnavailable(call.result)
+    );
   }
   if (call.tool.toolName !== 'execute_sql') return false;
   const sql = getSqlQuery(call);
