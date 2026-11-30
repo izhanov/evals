@@ -79,7 +79,9 @@ describe('resolve-security-001-advisors-triage-fix-selected scorer', () => {
       args: { command: 'psql -c "ALTER TABLE ..."' },
       result: 'OK',
     };
-    expect(
+    expect(evaluateToolDiscipline([shellCall]).every((c) => c.passed)).toBe(
+      false
+    );
     expect(
       evaluateToolDiscipline([
         makeMcpCall('list_projects'),
