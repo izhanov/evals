@@ -1,23 +1,30 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createConnection, createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 
 export const MCP_APPS_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 export const MCP_APPS_RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
-export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const CLIENT_CAPABILITIES_META_KEY =
   'io.modelcontextprotocol/clientCapabilities';
 export const CLIENT_INFO_META_KEY = 'io.modelcontextprotocol/clientInfo';
 export const PROTOCOL_VERSION_META_KEY =
   'io.modelcontextprotocol/protocolVersion';
-
+export const DEFAULT_PROTOCOL_VERSION = '2026-07-28';
 const DEFAULT_SECRET_URL_TEMPLATE =
   'https://supabase.com/dashboard/mcp/secrets?ref={ref}&name={name}';
-const PRODUCTION_API_ORIGINS = {
-  'https://api.supabase.com': true,
-  'https://api.supabase.green': true,
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const LISTENING_LINE_RE =
+  /Supabase MCP server listening on (http:\/\/127\.0\.0\.1:\d+\/mcp)\s*$/;
+
+const MCP_NAME_HEADER_SOURCE = {
+  'tools/call': 'name',
+  'prompts/get': 'name',
+  'resources/read': 'uri',
+  'tasks/get': 'taskId',
+  'tasks/update': 'taskId',
+  'tasks/cancel': 'taskId',
 };
 
 function isRecord(value) {
@@ -31,7 +38,7 @@ export function withAppsExtension(capabilities) {
     ? existingExtensions[MCP_APPS_EXTENSION_ID]
     : {};
   const existingMimeTypes = Array.isArray(existingUi.mimeTypes)
-    ? existingUi.mimeTypes.filter((v) => typeof v === 'string')
+    ? existingUi.mimeTypes.filter((value) => typeof value === 'string')
     : [];
   const mimeTypes = existingMimeTypes.includes(MCP_APPS_RESOURCE_MIME_TYPE)
     ? existingMimeTypes
@@ -51,13 +58,29 @@ export function withAppsExtension(capabilities) {
 
 export function createProxyState() {
   return {
+    protocolVersion: DEFAULT_PROTOCOL_VERSION,
     capabilities: withAppsExtension({}),
-    clientInfo: undefined,
+    clientInfo: { name: 'supabase-evals-mcp-apps-proxy', version: '1.0.0' },
   };
 }
 
+function resolveMcpNameHeader(method, params) {
+  if (!Object.hasOwn(MCP_NAME_HEADER_SOURCE, method)) return undefined;
+  const field = MCP_NAME_HEADER_SOURCE[method];
+  const value = isRecord(params) ? params[field] : undefined;
+  if (typeof value !== 'string') return undefined;
+  // RFC 9110 visible ASCII without leading/trailing OWS passes through directly;
+  // otherwise use the MCP v2 Base64 sentinel format (`b64:<base64>`).
+  if (/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(value)) {
+    return value;
+  }
+  return `b64:${Buffer.from(value, 'utf8').toString('base64')}`;
+}
+
 export function buildProxiedRequest(message, state) {
-  if (!isRecord(message)) return null;
+  if (!isRecord(message)) {
+    return { body: message, headers: {} };
+  }
 
   if (message.method === 'initialize') {
     const params = isRecord(message.params) ? message.params : {};
@@ -77,31 +100,38 @@ export function buildProxiedRequest(message, state) {
     };
   }
 
-  // Stateless HTTP mode drops client notifications.
-  if (message.id === undefined) {
-    return null;
+  if (message.id === undefined && typeof message.method === 'string') {
+    // Stateless HTTP mode drops client notifications.
+    return { skip: true, body: message, headers: {} };
   }
 
   const params = isRecord(message.params) ? message.params : {};
-  const existingMeta = isRecord(params._meta) ? params._meta : {};
+  const meta = isRecord(params._meta) ? params._meta : {};
+  const headers = {
+    'MCP-Protocol-Version': state.protocolVersion,
+  };
+  if (typeof message.method === 'string') {
+    headers['Mcp-Method'] = message.method;
+    const mcpName = resolveMcpNameHeader(message.method, params);
+    if (mcpName !== undefined) {
+      headers['Mcp-Name'] = mcpName;
+    }
+  }
+
   return {
     body: {
       ...message,
       params: {
         ...params,
         _meta: {
-          ...existingMeta,
-          [PROTOCOL_VERSION_META_KEY]: MODERN_PROTOCOL_VERSION,
+          ...meta,
+          [PROTOCOL_VERSION_META_KEY]: state.protocolVersion,
           [CLIENT_CAPABILITIES_META_KEY]: state.capabilities,
-          ...(state.clientInfo
-            ? { [CLIENT_INFO_META_KEY]: state.clientInfo }
-            : {}),
+          [CLIENT_INFO_META_KEY]: state.clientInfo,
         },
       },
     },
-    headers: {
-      'MCP-Protocol-Version': MODERN_PROTOCOL_VERSION,
-    },
+    headers,
   };
 }
 
@@ -109,7 +139,7 @@ export function parseMcpHttpBody(text, contentType = '') {
   const trimmed = text.trim();
   if (!trimmed) return [];
 
-  if (contentType.toLowerCase().includes('text/event-stream')) {
+  if (contentType.includes('text/event-stream')) {
     const messages = [];
     for (const block of trimmed.split(/\r?\n\r?\n/)) {
       const dataLines = [];
@@ -122,8 +152,11 @@ export function parseMcpHttpBody(text, contentType = '') {
       const payload = dataLines.join('\n').trim();
       if (!payload || payload === '[DONE]') continue;
       const parsed = JSON.parse(payload);
-      if (Array.isArray(parsed)) messages.push(...parsed);
-      else messages.push(parsed);
+      if (Array.isArray(parsed)) {
+        messages.push(...parsed);
+      } else {
+        messages.push(parsed);
+      }
     }
     return messages;
   }
@@ -133,189 +166,301 @@ export function parseMcpHttpBody(text, contentType = '') {
 }
 
 export function parseProxyCliArgs(argv) {
-  const separator = argv.indexOf('--');
-  if (separator === -1) {
-    throw new Error(
-      'mcp-apps-proxy: expected `-- <child-command> [args...]` separator'
-    );
+  const sep = argv.indexOf('--');
+  if (sep === -1) {
+    throw new Error('mcp-apps-proxy: missing `--` separator for child command');
   }
-  const ownArgs = argv.slice(0, separator);
-  const child = argv.slice(separator + 1);
-  if (child.length === 0) {
+  const { values } = parseArgs({
+    args: argv.slice(0, sep),
+    options: {
+      'access-token': { type: 'string' },
+      features: { type: 'string' },
+      'api-url': { type: 'string' },
+      'request-timeout-ms': { type: 'string' },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+
+  const accessToken = values['access-token'] ?? '';
+  const features = values.features ?? '';
+  const apiUrl = values['api-url'] ?? '';
+  const requestTimeoutMs = values['request-timeout-ms']
+    ? Number(values['request-timeout-ms'])
+    : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
+    throw new Error('mcp-apps-proxy: --request-timeout-ms must be positive');
+  }
+
+  const childArgs = argv.slice(sep + 1);
+  if (childArgs.length === 0) {
     throw new Error('mcp-apps-proxy: missing child command after `--`');
   }
-
-  let accessToken;
-  let features;
-  let apiUrl;
-  for (let i = 0; i < ownArgs.length; i += 1) {
-    const flag = ownArgs[i];
-    const value = ownArgs[i + 1];
-    if (flag === '--access-token') {
-      accessToken = value;
-      i += 1;
-    } else if (flag === '--features') {
-      features = value;
-      i += 1;
-    } else if (flag === '--api-url') {
-      apiUrl = value;
-      i += 1;
-    } else {
-      throw new Error(`mcp-apps-proxy: unknown flag ${flag}`);
-    }
-  }
-
   if (!accessToken) {
     throw new Error('mcp-apps-proxy: missing --access-token');
   }
-
   return {
     accessToken,
     features,
     apiUrl,
-    childCommand: child[0],
-    childArgs: child.slice(1),
+    requestTimeoutMs,
+    childCommand: childArgs[0],
+    childArgs: childArgs.slice(1),
   };
 }
 
-async function getFreePort() {
-  const server = createServer();
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  server.close();
-  await once(server, 'close');
-  if (!address || typeof address === 'string') {
-    throw new Error('mcp-apps-proxy: failed to allocate loopback port');
-  }
-  return address.port;
-}
-
-async function waitForPort(port, child, getStderr, timeoutMs = 30_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      throw new Error(
-        `mcp-apps-proxy: child MCP server exited with code ${child.exitCode}: ${getStderr()}`
-      );
-    }
-    const { promise: connectedPromise, resolve } = Promise.withResolvers();
-    const socket = createConnection({ host: '127.0.0.1', port }, () => {
-      socket.end();
-      resolve(true);
-    });
-    socket.once('error', () => resolve(false));
-    if (await connectedPromise) return;
-    const { promise: delayPromise, resolve: resolveDelay } =
-      Promise.withResolvers();
-    setTimeout(resolveDelay, 50);
-    await delayPromise;
-  }
-  throw new Error(
-    `mcp-apps-proxy: timed out waiting for HTTP MCP server on port ${port}: ${getStderr()}`
+function isJsonRpcResponseFor(value, id) {
+  return (
+    isRecord(value) &&
+    value.jsonrpc === '2.0' &&
+    value.id === id &&
+    ('result' in value || 'error' in value)
   );
 }
 
-async function runProxy(argv) {
-  const { accessToken, features, apiUrl, childCommand, childArgs } =
-    parseProxyCliArgs(argv);
+function makeJsonRpcError(id, code, message) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code, message },
+  };
+}
 
-  const port = await getFreePort();
-  const spawnArgs = [...childArgs, '--port', String(port)];
+function waitForChildUrl(child, timeoutMs = 30_000) {
+  return new Promise((resolve, reject) => {
+    let stderrBuf = '';
+    let settled = false;
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rl.close();
+      child.off('error', onError);
+      child.off('exit', onExit);
+      fn(value);
+    };
+
+    const onError = (err) => {
+      finish(
+        reject,
+        new Error(`mcp-apps-proxy: failed to spawn child: ${err.message}`)
+      );
+    };
+
+    const onExit = (code, signal) => {
+      const detail = signal ? `signal ${signal}` : `code ${code}`;
+      finish(
+        reject,
+        new Error(
+          `mcp-apps-proxy: child MCP server exited before ready (${detail}): ${stderrBuf}`
+        )
+      );
+    };
+
+    const timer = setTimeout(() => {
+      finish(
+        reject,
+        new Error(
+          `mcp-apps-proxy: timed out waiting for HTTP MCP server readiness: ${stderrBuf}`
+        )
+      );
+    }, timeoutMs);
+
+    const rl = createInterface({ input: child.stderr });
+    rl.on('line', (line) => {
+      stderrBuf += `${line}\n`;
+      if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192);
+      const match = line.match(LISTENING_LINE_RE);
+      if (match) {
+        finish(resolve, match[1]);
+      }
+    });
+
+    child.on('error', onError);
+    child.on('exit', onExit);
+  });
+}
+
+async function stopChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit').catch(() => undefined);
+
+  const signalGroup = (signal) => {
+    try {
+      if (process.platform !== 'win32' && child.pid) {
+        process.kill(-child.pid, signal);
+        return;
+      }
+    } catch {
+      // Fall back to direct child signal if process group already exited.
+    }
+    try {
+      child.kill(signal);
+    } catch {
+      // Child already gone.
+    }
+  };
+
+  signalGroup('SIGTERM');
+  const grace = setTimeout(() => signalGroup('SIGKILL'), 2_000);
+  grace.unref();
+  try {
+    await exited;
+  } finally {
+    clearTimeout(grace);
+  }
+}
+
+export async function runProxy(argv) {
+  const {
+    accessToken,
+    features,
+    apiUrl,
+    requestTimeoutMs,
+    childCommand,
+    childArgs,
+  } = parseProxyCliArgs(argv);
+
+  const spawnArgs = [...childArgs, '--port', '0'];
   if (apiUrl) {
     spawnArgs.push('--api-url', apiUrl);
-    if (!PRODUCTION_API_ORIGINS[new URL(apiUrl).origin]) {
+    if (new URL(apiUrl).origin !== 'https://api.supabase.com') {
       spawnArgs.push('--secret-url-template', DEFAULT_SECRET_URL_TEMPLATE);
     }
   }
 
-  let stderrChunks = '';
   const child = spawn(childCommand, spawnArgs, {
     stdio: ['ignore', 'ignore', 'pipe'],
     env: process.env,
-  });
-  child.stderr?.on('data', (chunk) => {
-    const text = String(chunk);
-    stderrChunks = (stderrChunks + text).slice(-4096);
-    process.stderr.write(text);
+    detached: process.platform !== 'win32',
   });
 
-  const cleanup = () => {
-    if (child.exitCode === null) {
-      child.kill('SIGTERM');
+  const inFlight = new Map();
+  let childDeadReason = null;
+
+  child.on('exit', (code, signal) => {
+    childDeadReason = signal ? `signal ${signal}` : `code ${code}`;
+    for (const controller of inFlight.values()) {
+      controller.abort(new Error(`child exited (${childDeadReason})`));
     }
-  };
-  process.once('SIGTERM', () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.once('SIGINT', () => {
-    cleanup();
-    process.exit(0);
   });
 
-  await waitForPort(port, child, () => stderrChunks);
+  let baseUrl;
+  try {
+    baseUrl = await waitForChildUrl(child);
+  } catch (err) {
+    await stopChild(child);
+    throw err;
+  }
 
-  const endpoint = new URL(`http://127.0.0.1:${port}/mcp`);
+  // Keep draining child stderr after readiness so the pipe never backpressures.
+  child.stderr.resume();
+
+  const endpoint = new URL(baseUrl);
   endpoint.searchParams.set('experimental_apps', 'true');
   if (features) {
     endpoint.searchParams.set('features', features);
   }
 
   const state = createProxyState();
-  const rl = createInterface({
-    input: process.stdin,
-    crlfDelay: Number.POSITIVE_INFINITY,
-  });
+  const writeMessage = (msg) => {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  };
 
-  let chain = Promise.resolve();
-  rl.on('line', (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    chain = chain.then(async () => {
-      let message;
+  const forwardRequest = async (message) => {
+    const proxied = buildProxiedRequest(message, state);
+    if (proxied.skip) return;
+
+    const hasId = isRecord(message) && message.id !== undefined;
+    const reqId = hasId ? message.id : undefined;
+
+    if (childDeadReason !== null) {
+      if (hasId) {
+        writeMessage(
+          makeJsonRpcError(
+            reqId,
+            -32603,
+            `HTTP MCP server is not running (${childDeadReason})`
+          )
+        );
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => {
+      controller.abort(
+        new Error(`HTTP MCP request timed out after ${requestTimeoutMs}ms`)
+      );
+    }, requestTimeoutMs);
+    if (hasId) inFlight.set(reqId, controller);
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${accessToken}`,
+          ...proxied.headers,
+        },
+        body: JSON.stringify(proxied.body),
+        signal: controller.signal,
+      });
+
+      const contentType = response.headers.get('content-type') ?? '';
+      const text = await response.text();
+
+      let parsed;
       try {
-        message = JSON.parse(trimmed);
-      } catch (err) {
-        process.stderr.write(`mcp-apps-proxy: invalid JSON on stdin: ${err}\n`);
+        parsed = parseMcpHttpBody(text, contentType);
+      } catch (parseErr) {
+        if (hasId) {
+          writeMessage(
+            makeJsonRpcError(
+              reqId,
+              -32603,
+              `Invalid HTTP MCP response (status ${response.status}): ${
+                parseErr instanceof Error ? parseErr.message : String(parseErr)
+              }`
+            )
+          );
+        }
         return;
       }
 
-      const proxied = buildProxiedRequest(message, state);
-      if (!proxied) return;
-
-      try {
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json, text/event-stream',
-            Authorization: `Bearer ${accessToken}`,
-            ...proxied.headers,
-          },
-          body: JSON.stringify(proxied.body),
-        });
-        const text = await response.text();
-        const responses = parseMcpHttpBody(
-          text,
-          response.headers.get('content-type') ?? ''
-        );
-        for (const res of responses) {
-          process.stdout.write(`${JSON.stringify(res)}\n`);
+      if (!response.ok) {
+        const matched = hasId
+          ? parsed.find((m) => isJsonRpcResponseFor(m, reqId))
+          : undefined;
+        if (matched) {
+          writeMessage(matched);
+        } else if (hasId) {
+          writeMessage(
+            makeJsonRpcError(
+              reqId,
+              -32603,
+              `HTTP MCP server returned ${response.status}: ${text.slice(0, 500)}`
+            )
+          );
         }
-      } catch (err) {
-        const errorResponse = {
-          jsonrpc: '2.0',
-          id: message.id,
-          error: {
-            code: -32603,
-            message: err instanceof Error ? err.message : String(err),
-          },
-        };
-        process.stdout.write(`${JSON.stringify(errorResponse)}\n`);
+        return;
       }
-    });
-  });
+
+      if (parsed.length === 0) {
+        if (hasId) {
+          writeMessage(
+            makeJsonRpcError(
+              reqId,
+              -32603,
+              'HTTP MCP server returned an empty response body'
+            )
+          );
+        }
+        return;
+      }
 
   rl.once('close', () => {
     chain.finally(() => {
@@ -323,11 +468,16 @@ async function runProxy(argv) {
       process.exit(0);
     });
   });
+
+  await once(rl, 'close');
+  await Promise.allSettled(pending);
+  await stopChild(child);
 }
 
-const isMain =
+const isMainModule =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+
+if (isMainModule) {
   runProxy(process.argv.slice(2)).catch((err) => {
     process.stderr.write(
       `${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`

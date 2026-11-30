@@ -224,7 +224,8 @@ describe('supabaseMcpServer().createConfig', () => {
       accessToken: 'secret-tok',
     });
     expect(config.command).toBe('node');
-    expect(config.args?.[0]).toMatch(/mcp-apps-proxy\.mjs$/);
+    const proxyPath = config.args?.[0];
+    expect(proxyPath).toMatch(/mcp-apps-proxy\.mjs$/);
     expect(config.args).toContain('--api-url');
     expect(config.args).toContain('http://127.0.0.1:54321');
     const sep = config.args?.indexOf('--') ?? -1;
@@ -240,16 +241,22 @@ describe('supabaseMcpServer().createConfig', () => {
     expect(rewritten['supabase-mcp']?.args).toContain(
       'http://host.docker.internal:54321'
     );
+    expect(rewritten['supabase-mcp']?.env?.NODE_OPTIONS).toContain(
+      'http://host.docker.internal%3A54321'
+    );
   });
 
   it('wraps npx HTTP transport with MCP Apps proxy when experimentalApps is true', async () => {
     clearEnv();
-    const { config } = await supabaseMcpServer({
+    const { config, mounts } = await supabaseMcpServer({
       version: '0.18.0',
       experimentalApps: true,
     }).createConfig({
       apiUrl: 'http://127.0.0.1:54321',
     });
+    const proxyPath = config.args?.[0];
+    expect(proxyPath).toMatch(/mcp-apps-proxy\.mjs$/);
+    expect(mounts).toEqual([{ hostPath: proxyPath, readonly: true }]);
     const sep = config.args?.indexOf('--') ?? -1;
     expect(config.args?.slice(sep + 1)).toEqual([
       'npx',

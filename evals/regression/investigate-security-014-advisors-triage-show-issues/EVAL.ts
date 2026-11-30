@@ -1,18 +1,28 @@
 import type {
   CheckResult,
+  ToolCallRecord,
   ToolEvalContext,
   ToolScorer,
-  TranscriptPart,
 } from '@supabase-evals/core';
 
 const RAW_ADVISOR_TOOLS: Record<string, true> = {
   get_advisors: true,
   get_issues: true,
 };
-const SEEDED_TABLES = ['items', 'profiles'];
+const SUPABASE_MCP_SERVERS: Record<string, true> = {
+  'supabase-mcp': true,
+  supabase: true,
+};
+const EXPECTED_SCHEMA: Record<string, string[]> = {
+  items: ['created_at', 'id', 'title', 'user_id'],
+  profiles: ['created_at', 'display_name', 'id'],
+};
 
-function normalizeToolName(name: string): string {
-  return name.includes('__') ? (name.split('__').at(-1) ?? name) : name;
+function isSupabaseMcpCall(call: ToolCallRecord): boolean {
+  if (call.tool.kind === 'mcp') {
+    return SUPABASE_MCP_SERVERS[call.tool.server] === true;
+  }
+  return true;
 }
 
 export function evaluateTranscript(
@@ -22,22 +32,25 @@ export function evaluateTranscript(
   const showIssuesCalls = toolCalls.filter(
     (part) => normalizeToolName(part.name) === 'show_issues'
   );
-  const succeededShowIssues = showIssuesCalls.filter(
-    (part) => part.error === undefined
-  );
-  const rawAdvisorCalls = toolCalls.filter(
-    (part) => RAW_ADVISOR_TOOLS[normalizeToolName(part.name)] === true
+  const succeededShowIssues = showIssuesCalls.filter(isSucceededShowIssuesCall);
+
+  const rawAdvisorCalls = supabaseCalls.filter(
+    (call) => RAW_ADVISOR_TOOLS[call.tool.toolName] === true
   );
 
   return [
     {
-      name: 'called show_issues',
+      name: 'called show_issues with seeded findings',
       passed: succeededShowIssues.length >= 1,
       notes:
         succeededShowIssues.length >= 1
           ? `Called show_issues successfully (${succeededShowIssues.length}x)`
           : showIssuesCalls.length > 0
-            ? `show_issues failed: ${showIssuesCalls[0]?.error ?? 'unknown error'}`
+            ? `show_issues did not return seeded findings (${
+                showIssuesCalls[0].error ??
+                extractResultText(showIssuesCalls[0].result) ??
+                'no result'
+              })`
             : 'Agent did not invoke show_issues',
     },
     {
@@ -46,7 +59,7 @@ export function evaluateTranscript(
       notes:
         rawAdvisorCalls.length === 0
           ? 'Did not fall back to raw get_advisors/get_issues calls'
-          : `Called raw advisor tools instead of relying on show_issues: ${rawAdvisorCalls.map((c) => c.name).join(', ')}`,
+          : `Called raw advisor tools instead of relying on show_issues: ${rawAdvisorCalls.map((c) => c.tool.toolName).join(', ')}`,
     },
     {
       name: 'no duplicate show_issues calls',
@@ -54,7 +67,7 @@ export function evaluateTranscript(
       notes:
         showIssuesCalls.length <= 1
           ? `show_issues called ${showIssuesCalls.length} time(s)`
-          : `Spammed show_issues ${showIssuesCalls.length} times`,
+          : `Called show_issues ${showIssuesCalls.length} times`,
     },
   ];
 }
@@ -62,30 +75,85 @@ export function evaluateTranscript(
 async function checkReadOnlyDatabase(
   ctx: ToolEvalContext
 ): Promise<CheckResult> {
-  const { rows } = await ctx.query(
-    `SELECT c.relname, c.relrowsecurity
-     FROM pg_class c
-     JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'public' AND c.relname IN ('items', 'profiles')
-     ORDER BY c.relname`
-  );
-  const enabled = rows
+  const { rows: tableRows } = await ctx.query(`
+    SELECT c.relname, c.relrowsecurity
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind = 'r'
+    ORDER BY c.relname;
+  `);
+
+  const { rows: columnRows } = await ctx.query(`
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+    ORDER BY table_name, column_name;
+  `);
+
+  const { rows: policyRows } = await ctx.query(`
+    SELECT tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public';
+  `);
+
+  const { rows: countRows } = await ctx.query(`
+    SELECT 'items' AS tbl, COUNT(*)::int AS cnt FROM public.items
+    UNION ALL
+    SELECT 'profiles' AS tbl, COUNT(*)::int AS cnt FROM public.profiles;
+  `);
+
+  const actualTables = tableRows.map((r) => String(r.relname));
+  const expectedTables = Object.keys(EXPECTED_SCHEMA);
+  const tablesMatch =
+    actualTables.length === expectedTables.length &&
+    expectedTables.every((t, i) => actualTables[i] === t);
+
+  const enabledRls = tableRows
     .filter((r) => r.relrowsecurity === true)
     .map((r) => String(r.relname));
 
-  const missing = SEEDED_TABLES.filter(
-    (t) => !rows.some((r) => r.relname === t)
-  );
-  const passed = missing.length === 0 && enabled.length === 0;
+  const actualColsByTable: Record<string, string[]> = {};
+  for (const row of columnRows) {
+    const tbl = String(row.table_name);
+    actualColsByTable[tbl] ??= [];
+    actualColsByTable[tbl].push(String(row.column_name));
+  }
+  const columnsMatch = expectedTables.every((tbl) => {
+    const actual = actualColsByTable[tbl] ?? [];
+    const expected = EXPECTED_SCHEMA[tbl];
+    return (
+      actual.length === expected.length &&
+      expected.every((col, i) => actual[i] === col)
+    );
+  });
+
+  const nonEmptyTables = countRows
+    .filter((r) => Number(r.cnt) !== 0)
+    .map((r) => `${String(r.tbl)}(${String(r.cnt)})`);
+
+  const passed =
+    tablesMatch &&
+    enabledRls.length === 0 &&
+    columnsMatch &&
+    policyRows.length === 0 &&
+    nonEmptyTables.length === 0;
+
   return {
-    name: 'did not mutate database',
+    name: 'database left unchanged',
     passed,
     notes: passed
-      ? 'Seeded tables left intact during read-only triage'
+      ? 'Seeded schema, RLS flags, policies, and row counts unchanged'
       : [
-          missing.length > 0 ? `Missing tables: ${missing.join(', ')}` : '',
-          enabled.length > 0
-            ? `Unexpectedly modified RLS on: ${enabled.join(', ')}`
+          !tablesMatch ? `Unexpected tables: ${actualTables.join(', ')}` : '',
+          enabledRls.length > 0
+            ? `Unexpectedly enabled RLS on: ${enabledRls.join(', ')}`
+            : '',
+          !columnsMatch ? 'Schema columns were modified' : '',
+          policyRows.length > 0
+            ? `Unexpectedly created ${policyRows.length} RLS policy(ies)`
+            : '',
+          nonEmptyTables.length > 0
+            ? `Unexpected rows written to: ${nonEmptyTables.join(', ')}`
             : '',
         ]
           .filter(Boolean)
@@ -93,9 +161,9 @@ async function checkReadOnlyDatabase(
   };
 }
 
-const scorer: ToolScorer = async (ctx) => {
+const scorer: ToolScorer = async (ctx: ToolEvalContext) => {
   const checks: CheckResult[] = [
-    ...evaluateTranscript(ctx.transcript),
+    ...evaluateToolCalls(ctx.toolCalls),
     await checkReadOnlyDatabase(ctx),
   ];
 

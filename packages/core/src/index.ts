@@ -1227,7 +1227,7 @@ export function supabaseMcpServer(
             : ['npx', `@supabase/mcp-server-supabase@${version}`, '--http']),
         ];
         const mounts: SandboxMount[] = [
-          { hostPath: dirname(proxyPath), readonly: true },
+          { hostPath: proxyPath, readonly: true },
           ...(local ? [{ hostPath: local.mountRoot, readonly: true }] : []),
         ];
         return {
