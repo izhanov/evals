@@ -305,6 +305,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@ai-sdk/anthropic':
+        specifier: 'catalog:'
+        version: 3.0.82(zod@4.6.7)
       '@ai-sdk/mcp':
         specifier: 'catalog:'
         version: 1.0.46(zod@4.6.7)

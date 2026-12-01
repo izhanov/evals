@@ -18,6 +18,7 @@ import type { RequestUsage, ToolCall, ToolName } from './transcript/types.js';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { createMCPClient } from '@ai-sdk/mcp';
 import { Experimental_StdioMCPTransport as StdioMCPTransport } from '@ai-sdk/mcp/mcp-stdio';
+import { anthropic } from '@ai-sdk/anthropic';
 import { openai } from '@ai-sdk/openai';
 import {
   Output,
@@ -706,15 +707,60 @@ const DEFAULT_JUDGE_PROVIDER_OPTIONS: AiSdkProviderOptions = {
   },
 };
 
+/**
+ * Names a judge model for local runs (e.g. `claude-sonnet-5-5`) when the
+ * default's provider key isn't at hand. CI leaves it unset, so published scores
+ * keep the judge their history was scored with.
+ */
+export const JUDGE_MODEL_ENV = 'EVALS_JUDGE_MODEL';
+
+export function resolveDefaultJudge(env: NodeJS.ProcessEnv = process.env): {
+  model: Exclude<LanguageModel, string>;
+  providerOptions: AiSdkProviderOptions;
+} {
+  const modelId = env[JUDGE_MODEL_ENV]?.trim();
+  if (!modelId) {
+    return {
+      model: DEFAULT_JUDGE_MODEL,
+      providerOptions: DEFAULT_JUDGE_PROVIDER_OPTIONS,
+    };
+  }
+  if (modelId.startsWith('claude-')) {
+    return {
+      model: anthropic(modelId),
+      providerOptions: {
+        anthropic: {
+          // The SDK only knows structured-output support for model ids in its
+          // table; for any other it falls back to a forced `json` tool call,
+          // which current Claude models reject. Ask for output_config.format.
+          structuredOutputMode: 'outputFormat',
+          effort: 'medium',
+        },
+      },
+    };
+  }
+  if (modelId.startsWith('gpt-')) {
+    return {
+      model: openai(modelId),
+      providerOptions: DEFAULT_JUDGE_PROVIDER_OPTIONS,
+    };
+  }
+  throw new Error(
+    `${JUDGE_MODEL_ENV}=${modelId}: expected a claude-* or gpt-* model id`
+  );
+}
+
 const JUDGE_SYSTEM =
   'You are a strict eval judge. Return only the requested structured judgment.';
 
 async function judge(
   args: JudgeInput
 ): Promise<{ verdict: JudgeResult; call: JudgeCall }> {
-  const model = args.model ?? DEFAULT_JUDGE_MODEL;
+  const fallback = args.model ? undefined : resolveDefaultJudge();
+  const model = args.model ?? fallback!.model;
   const providerOptions =
-    args.providerOptions ?? DEFAULT_JUDGE_PROVIDER_OPTIONS;
+    args.providerOptions ??
+    (fallback ? fallback.providerOptions : DEFAULT_JUDGE_PROVIDER_OPTIONS);
   assertProviderReady(model.provider);
   const prompt = ['Rubric:', args.rubric, '', 'Input:', args.input].join('\n');
   const startedAt = Date.now();
