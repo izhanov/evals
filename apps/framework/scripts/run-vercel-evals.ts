@@ -23,6 +23,7 @@ import pRetry, { AbortError } from 'p-retry';
 import { z } from 'zod';
 import { positiveInteger, readFlag } from '../lib/cli-args.js';
 import { discoverExperimentFiles } from '../lib/experiment-files.js';
+import { EVAL_DIR_DEPTH, REFERENCE_DIRS } from '../harness/reference-agents.js';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 /** Base for sandbox URLs printed during runs */
@@ -430,6 +431,12 @@ async function runPairOnce(
         content: `${agentEnvironment(options.pins)}\n`,
       },
     ]);
+    await runSandboxCommand(sandbox, label, 'strip reference material', {
+      cmd: 'sh',
+      args: ['-c', stripReferenceDirsScript()],
+      cwd: sandbox.cwd,
+      timeoutMs: 60_000,
+    });
     console.log(`${label} run eval`);
     await runSandboxCommand(
       sandbox,
@@ -646,6 +653,30 @@ async function runSandboxCommand(
 export interface PendingResult {
   partialPath: string;
   finalPath: string;
+}
+
+/**
+ * Removes reference material (`evals/<suite>/<id>/{solution,mutants}/`) from
+ * the sandbox checkout before the agent starts. The agent shares this machine,
+ * and a local-stack sandbox mounts the Docker socket, so anything left on disk
+ * is reachable. `.git` goes too: even a depth-1 clone holds HEAD's blobs, so
+ * `git show HEAD:…/solution/…` would bring them back. Nothing after the
+ * submodule init needs git.
+ *
+ * Plain globs, not `find`: the sandbox image may not ship findutils (minimal
+ * Amazon Linux doesn't). `.[!.]*` covers dot-prefixed eval dirs, which eval
+ * discovery also picks up; an unmatched glob stays literal and `rm -f` ignores it.
+ */
+export function stripReferenceDirsScript() {
+  const parents = Array.from({ length: EVAL_DIR_DEPTH - 1 }, () => '*');
+  const evalDirs = [
+    ['evals', ...parents, '*'],
+    ['evals', ...parents, '.[!.]*'],
+  ].map((parts) => parts.join('/'));
+  const targets = evalDirs.flatMap((dir) =>
+    REFERENCE_DIRS.map((name) => `${dir}/${name}`)
+  );
+  return `rm -rf ${targets.join(' ')} .git`;
 }
 
 /**

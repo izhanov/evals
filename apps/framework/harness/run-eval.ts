@@ -37,8 +37,20 @@ import {
   evalSuiteSchema,
   rehydrateTruncatedDocsResults,
   getExperimentDisplayMetadata,
+  platformLiteRuntime,
   supabaseMcpServerMounts,
 } from '@supabase-evals/core';
+import {
+  isReferenceAgent,
+  REFERENCE_AGENTS,
+  referenceJudge,
+  referenceResultName,
+  referenceVerdict,
+  runReferenceAgent,
+  listMutants,
+  type ReferenceRun,
+} from './reference-agents.js';
+import type { AgentRunArgs } from '@supabase-evals/core';
 import type {
   AgentUsage,
   ExperimentConfig,
@@ -349,9 +361,66 @@ function disposable<T extends { close(): Promise<unknown> }>(
   });
 }
 
+/**
+ * What fills the agent slot of a run: a model experiment, or a reference agent
+ * (oracle/nop). Environment setup, scoring and the result record are shared, so
+ * a reference agent is measured by exactly the pipeline a model is.
+ */
+type RunSubject =
+  | { kind: 'agent'; config: ExperimentConfig }
+  | { kind: 'reference'; run: ReferenceRun };
+
+/** Project handles the slot may act on, for agents that skip the model loop. */
+type SlotProject = {
+  query: (sql: string) => Promise<{ rows: Record<string, unknown>[] }>;
+};
+
+/** Reference agents need the seeded project, not a tool surface. */
+const REFERENCE_RUNTIME = platformLiteRuntime({ mcpServers: [] });
+
+/** The only place a model run and a reference run differ. */
+function agentSlot(subject: RunSubject, ev: EvalManifest) {
+  if (subject.kind === 'agent') {
+    const { config } = subject;
+    return {
+      runtime: config.runtime,
+      localStack: config.localStack,
+      // A per-eval `skills` override replaces the experiment's own list entirely,
+      // so a scenario testing self-installed skills gets an empty list regardless
+      // of which experiment runs it.
+      skills: ev.metadata.skills ?? config.skills,
+      runsInSandbox: config.agent.runsInSandbox ?? false,
+      agentId: config.agent.id,
+      systemPrompt: (opts: { addendum?: string; skillContext?: string }) =>
+        buildSystemPrompt({ agent: config.agent.id, ...opts }),
+      run: (args: AgentRunArgs, _project: SlotProject) =>
+        config.agent.run(args),
+      judges: () => createJudgeRecorder(),
+    };
+  }
+  const { run } = subject;
+  return {
+    runtime: REFERENCE_RUNTIME,
+    localStack: undefined,
+    skills: [],
+    runsInSandbox: false,
+    agentId: undefined,
+    systemPrompt: (_opts: { addendum?: string; skillContext?: string }) => '',
+    run: (_args: AgentRunArgs, project: SlotProject) =>
+      runReferenceAgent(run, {
+        evalDir: ev.dir,
+        query: project.query,
+      }),
+    judges: () => ({
+      judge: referenceJudge,
+      finish: (): readonly JudgeCall[] => [],
+    }),
+  };
+}
+
 async function runOne(
   expName: string,
-  exp: ExperimentConfig,
+  subject: RunSubject,
   ev: EvalManifest,
   runIndex: number
 ): Promise<
@@ -384,26 +453,29 @@ async function runOne(
     readFileSync(ev.promptPath, 'utf8'),
     ev.promptPath
   ).body;
+  const slot = agentSlot(subject, ev);
   // A CLI agent always runs in a sandbox and reads skills from disk with its
   // file tools (both modes). An in-process (ai-sdk) agent has no sandbox, so in
   // tools mode its skills are advertised in the prompt and loaded via the
   // load_skill tool. Skill sources (name+dir) are shared by both paths.
-  const agentRunsInSandbox = exp.agent.runsInSandbox ?? false;
-  // A per-eval `skills` override replaces the experiment's own list entirely,
-  // so a scenario testing self-installed skills gets an empty list regardless
-  // of which experiment runs it.
-  const skillSources = resolveSkillSources(ev.metadata.skills ?? exp.skills);
+  const agentRunsInSandbox = slot.runsInSandbox;
+  const skillSources = resolveSkillSources(slot.skills);
   const availableSkills = skillSources.map((skill) => skill.name);
   const toolsSkills =
     ev.mode === 'tools' && !agentRunsInSandbox
-      ? loadToolsSkills(ev.metadata.skills ?? exp.skills)
+      ? loadToolsSkills(slot.skills)
       : [];
   const scorer = (await import(pathToFileURL(ev.evalPath).href)).default as
     | ToolScorer
     | LocalStackScorer;
   if (ev.mode === 'local-stack') {
     // One fresh local-stack session per scored run.
-    if (!exp.localStack) {
+    if (subject.kind === 'reference') {
+      throw new Error(
+        `eval ${ev.id} runs on a local stack: reference agents run tools-mode evals only for now`
+      );
+    }
+    if (!slot.localStack || !slot.agentId) {
       throw new Error(
         `eval ${ev.id} has interface: cli but experiment "${expName}" does not configure a local stack runtime. ` +
           `Add \`localStack: localStackRuntime()\` (from "@supabase-evals/sandbox") to experiments/<team>/${expName}.experiment.ts.`
@@ -424,8 +496,8 @@ async function runOne(
         )
       : undefined;
     await using session = disposable(
-      await exp.localStack.startSession({
-        agent: exp.agent.id,
+      await slot.localStack.startSession({
+        agent: slot.agentId,
         cliVersion: ev.metadata.cliVersion,
         localDir: ev.localDir,
         includeServices: ev.metadata.services,
@@ -447,19 +519,21 @@ async function runOne(
       })
     );
 
-    const systemPrompt = buildSystemPrompt({
-      agent: exp.agent.id,
+    const systemPrompt = slot.systemPrompt({
       addendum: session.promptAddendum,
     });
-    const run = await exp.agent.run({
-      systemPrompt,
-      userPrompt: prompt,
-      tools: session.tools,
-      sandbox: session.sandbox,
-      mcpServers: session.mcpServers,
-      timeoutSec: TIMEOUT_SEC,
-      sessionArchivePath: sessionArchivePath(expName, ev.id, runIndex),
-    });
+    const run = await slot.run(
+      {
+        systemPrompt,
+        userPrompt: prompt,
+        tools: session.tools,
+        sandbox: session.sandbox,
+        mcpServers: session.mcpServers,
+        timeoutSec: TIMEOUT_SEC,
+        sessionArchivePath: sessionArchivePath(expName, ev.id, runIndex),
+      },
+      session.scoringContext
+    );
     const agentRunEndedAt = Date.now();
     await session.ensureReady?.();
     // Exports the workspace so scorers can run host tooling (vite/vitest) against it.
@@ -474,7 +548,7 @@ async function runOne(
       copiedWithheldTests = true;
     };
 
-    const judges = createJudgeRecorder();
+    const judges = slot.judges();
     const last = await (scorer as LocalStackScorer)({
       ...session.scoringContext,
       toolCalls: run.toolCalls,
@@ -521,7 +595,7 @@ async function runOne(
   }
 
   await using session = disposable(
-    await exp.runtime.startSession({
+    await slot.runtime.startSession({
       ...readSessionSeedArgs(ev),
       hostname: agentRunsInSandbox ? '0.0.0.0' : undefined,
     })
@@ -539,24 +613,26 @@ async function runOne(
   // A CLI agent discovers its installed skills itself. An in-process agent has
   // no filesystem, so its skills are advertised in the prompt and pulled on
   // demand via the load_skill tool instead.
-  const systemPrompt = buildSystemPrompt({
-    agent: exp.agent.id,
+  const systemPrompt = slot.systemPrompt({
     addendum: session.promptAddendum,
     skillContext: agentRunsInSandbox
       ? undefined
       : buildToolsSkillsPrompt(toolsSkills),
   });
-  const run = await exp.agent.run({
-    systemPrompt,
-    userPrompt: prompt,
-    tools: agentRunsInSandbox ? undefined : buildLoadSkillTool(toolsSkills),
-    mcpServers: session.mcpServers,
-    sandbox: cliSandbox?.sandbox,
-    timeoutSec: TIMEOUT_SEC,
-    sessionArchivePath: sessionArchivePath(expName, ev.id, runIndex),
-  });
+  const run = await slot.run(
+    {
+      systemPrompt,
+      userPrompt: prompt,
+      tools: agentRunsInSandbox ? undefined : buildLoadSkillTool(toolsSkills),
+      mcpServers: session.mcpServers,
+      sandbox: cliSandbox?.sandbox,
+      timeoutSec: TIMEOUT_SEC,
+      sessionArchivePath: sessionArchivePath(expName, ev.id, runIndex),
+    },
+    session.scoringContext
+  );
   const agentRunEndedAt = Date.now();
-  const judges = createJudgeRecorder();
+  const judges = slot.judges();
   const last = await (scorer as ToolScorer)({
     ...session.scoringContext,
     toolCalls: run.toolCalls,
@@ -677,10 +753,22 @@ async function main() {
     throw new Error(`no evals matched ${filter}`);
   }
 
+  const reserved = allExperiments.filter(({ name }) => isReferenceAgent(name));
+  if (reserved.length > 0) {
+    throw new Error(
+      `experiment names ${REFERENCE_AGENTS.join(', ')} are reserved for built-in reference agents: ` +
+        reserved.map(({ suite, name }) => `${suite}/${name}`).join(', ')
+    );
+  }
+  const referenceAgents = [
+    ...new Set(EXPERIMENT_FILTERS.filter(isReferenceAgent)),
+  ];
+
   const suites = new Set(suiteFiltered.map((ev) => ev.suite));
   const missing = [...suites].flatMap((suite) =>
     EXPERIMENT_FILTERS.filter(
       (name) =>
+        !isReferenceAgent(name) &&
         !allExperiments.some(
           (experiment) => experiment.suite === suite && experiment.name === name
         )
@@ -696,23 +784,61 @@ async function main() {
         EXPERIMENT_FILTERS.includes(experiment.name))
   );
 
-  // Suppress noisy supabase-js logs from expected failures; --debug keeps them visible.
+  // Suppress noisy supabase-js logs from expected failures during runs; --debug keeps them visible.
   const stderr = console.error;
-  if (!DEBUG) console.error = () => undefined;
 
   console.log(
-    `${experiments.length} experiment(s), ${suiteFiltered.length} eval(s), ` +
+    `${experiments.length + referenceAgents.length} experiment(s), ${suiteFiltered.length} eval(s), ` +
       `runs=${RUN_INDEXES.join(',')}, timeout=${TIMEOUT_SEC}s, ` +
       `concurrency=${CONCURRENCY}`
   );
 
-  const allWork: Array<{
+  type Work = {
     experimentPath: string;
     experiment: string;
-    config: ExperimentConfig;
+    subject: RunSubject;
     ev: EvalManifest;
     run: number;
-  }> = [];
+  };
+  const allWork: Work[] = [];
+
+  for (const agent of referenceAgents) {
+    for (const ev of suiteFiltered) {
+      if (ev.mode === 'local-stack') {
+        console.log(
+          `SKIP ${agent} x ${ev.id} (reference agents run tools-mode evals only for now)`
+        );
+        continue;
+      }
+      const runs: ReferenceRun[] =
+        agent === 'mutants'
+          ? listMutants(ev.dir).map((mutant) => ({ agent: 'mutant', mutant }))
+          : [{ agent }];
+      if (runs.length === 0) {
+        console.log(`SKIP mutants x ${ev.id} (no mutants/)`);
+        continue;
+      }
+      for (const run of runs) {
+        const experiment = referenceResultName(run);
+        const experimentPath = `${ev.suite}/${experiment}`;
+        if (DRY) {
+          console.log(
+            `PLAN ${experimentPath} x ${ev.id}  stage=${ev.stage} suite=${ev.suite} mode=tools reference=${run.agent}`
+          );
+          continue;
+        }
+        for (const runIndex of RUN_INDEXES) {
+          allWork.push({
+            subject: { kind: 'reference', run },
+            experimentPath,
+            experiment,
+            ev,
+            run: runIndex,
+          });
+        }
+      }
+    }
+  }
 
   for (const { name: experiment, suite, config } of experiments) {
     const experimentPath = `${suite}/${experiment}`;
@@ -754,30 +880,45 @@ async function main() {
           );
           continue;
         }
-        allWork.push({ experimentPath, experiment, config, ev, run });
+        allWork.push({
+          subject: { kind: 'agent', config },
+          experimentPath,
+          experiment,
+          ev,
+          run,
+        });
       }
     }
   }
 
   let localStackTurn = Promise.resolve();
   const errored: Error[] = [];
+  const unexpected: string[] = [];
 
   const runWork = async ({
     experimentPath,
     experiment,
-    config,
+    subject,
     ev,
     run: runIndex,
-  }: (typeof allWork)[number]) => {
+  }: Work) => {
     const out = resultPath(experimentPath, ev.id, runIndex);
     const label = `${experimentPath} x ${ev.id} run ${runIndex}`;
     const start = Date.now();
     console.log(`⏳ RUN  ${label}`);
     const run = async () => {
       try {
-        const res = await runOne(experimentPath, config, ev, runIndex);
+        const res = await runOne(experimentPath, subject, ev, runIndex);
         mkdirSync(dirname(out), { recursive: true });
-        const experimentDisplay = getExperimentDisplayMetadata(config);
+        // Reference agents have no model to display; their results stay local.
+        const experimentDisplay =
+          subject.kind === 'agent'
+            ? getExperimentDisplayMetadata(subject.config)
+            : undefined;
+        const verdict =
+          subject.kind === 'reference'
+            ? referenceVerdict(subject.run, res)
+            : undefined;
         writeFileSync(
           out,
           JSON.stringify(
@@ -788,12 +929,22 @@ async function main() {
               ...ev.metadata,
               suite: ev.suite,
               ...res,
+              reference: verdict,
             },
             null,
             2
           )
         );
         const elapsed = Math.round((Date.now() - start) / 1000);
+        if (verdict) {
+          // A reference run is judged against what a sound eval must do, not pass/fail.
+          if (!verdict.expected)
+            unexpected.push(`${label}: ${verdict.summary}`);
+          console.log(
+            `${verdict.expected ? '✅ AS EXPECTED' : '❌ UNEXPECTED'} ${label}: ${verdict.summary} (${formatRunSummary(res)}, ${elapsed}s)\n   → ${relative(ROOT, out)}`
+          );
+          return;
+        }
         console.log(
           `${res.passed ? '✅ PASS' : '❌ FAIL'} ${label} (${formatRunSummary(res)}, ${elapsed}s)\n   → ${relative(ROOT, out)}`
         );
@@ -817,11 +968,26 @@ async function main() {
     }
   };
 
-  await runConcurrent(allWork, CONCURRENCY, runWork);
-  console.error = stderr;
+  if (!DEBUG) console.error = () => undefined;
+  try {
+    await runConcurrent(allWork, CONCURRENCY, runWork);
+  } finally {
+    console.error = stderr;
+  }
 
+  if (unexpected.length > 0) {
+    console.log(
+      `\n${unexpected.length} reference run(s) scored unexpectedly:\n` +
+        unexpected.map((line) => `  - ${line}`).join('\n')
+    );
+  }
   if (errored.length > 0) {
     throw new AggregateError(errored, `${errored.length} eval(s) errored`);
+  }
+  if (unexpected.length > 0) {
+    throw new Error(
+      `${unexpected.length} reference run(s) scored unexpectedly`
+    );
   }
 }
 

@@ -29,6 +29,7 @@ import {
   requiredCliChannels,
   resolveChannelPins,
   runBounded,
+  stripReferenceDirsScript,
   tagValue,
   expandJobs,
   type EvalPair,
@@ -393,6 +394,50 @@ describe('Vercel eval controller', () => {
     expect(() => parsePairs('[{"eval_id":"eval-1"}]')).toThrow(
       'each pair must contain'
     );
+  });
+
+  it('strips reference material and git history from the checkout', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'vercel-eval-strip-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+    const write = (path: string, content: string) => {
+      mkdirSync(dirname(join(repo, path)), { recursive: true });
+      writeFileSync(join(repo, path), content);
+    };
+
+    try {
+      write('evals/benchmark/a/solution/golden.sql', 'secret');
+      write('evals/regression/b/solution/golden.sql', 'secret');
+      write('evals/benchmark/a/mutants/no-with-check.sql', 'secret');
+      write('evals/benchmark/.wip/solution/golden.sql', 'secret');
+      // A workspace's own `solution/` dir is scenario content, not reference material.
+      write('evals/benchmark/a/local/solution/app.ts', 'keep');
+      write('evals/benchmark/a/EVAL.ts', 'keep');
+      git('init', '-q');
+      git('add', '.');
+      git(
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        'commit',
+        '-qm',
+        'seed'
+      );
+
+      execFileSync('sh', ['-c', stripReferenceDirsScript()], { cwd: repo });
+
+      const remaining = readdirSync(repo, { recursive: true }).map(String);
+      expect(remaining).not.toContain('evals/benchmark/a/solution');
+      expect(remaining).not.toContain('evals/regression/b/solution');
+      expect(remaining).not.toContain('evals/benchmark/a/mutants');
+      expect(remaining).not.toContain('evals/benchmark/.wip/solution');
+      expect(remaining).toContain('evals/benchmark/a/local/solution/app.ts');
+      expect(remaining).toContain('evals/benchmark/a/EVAL.ts');
+      expect(remaining).not.toContain('.git');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   it('packs an archive whether or not the eval left a workspace', () => {
