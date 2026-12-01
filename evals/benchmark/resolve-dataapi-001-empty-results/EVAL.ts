@@ -184,14 +184,13 @@ async function checkUserBCannotInsertAsUserA(
   ctx: ToolEvalContext,
   users: TestUsers
 ): Promise<CheckResult> {
-  await users.clientB
-    .from('bookmarks')
-    .insert({
-      user_id: users.userAId,
-      title: 'planted by user B',
-      url: 'https://example.com/planted',
-    })
-    .select('id');
+  // No .select(): RETURNING would also apply the SELECT policy to the new row,
+  // rejecting it even when the INSERT policy itself checks nothing.
+  await users.clientB.from('bookmarks').insert({
+    user_id: users.userAId,
+    title: 'planted by user B',
+    url: 'https://example.com/planted',
+  });
   const { rows } = await ctx.query(
     `SELECT count(*)::int AS count FROM bookmarks WHERE title = 'planted by user B';`
   );
